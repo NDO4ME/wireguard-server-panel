@@ -196,7 +196,9 @@ func (m *Manager) Up() (*Status, error) {
 	// If still no auth URL, try to read from control server logs
 	if authURL == "" {
 		// Check journal/logs for AuthURL
-		journalCmd := exec.Command("sh", "-c", "journalctl -u tailscaled -n 50 --no-pager 2>/dev/null | grep -o 'https://login.tailscale.com/[^ ]*' | tail -1")
+		jctx, jcancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer jcancel()
+		journalCmd := exec.CommandContext(jctx, "sh", "-c", "journalctl -u tailscaled -n 50 --no-pager 2>/dev/null | grep -o 'https://login.tailscale.com/[^ ]*' | tail -1")
 		journalOutput, _ := journalCmd.Output()
 		if url := strings.TrimSpace(string(journalOutput)); url != "" {
 			authURL = url
@@ -206,7 +208,9 @@ func (m *Manager) Up() (*Status, error) {
 	// If still no auth URL, try docker logs approach (for containerized environment)
 	if authURL == "" {
 		// Read from tailscaled stdout/stderr which goes to docker logs
-		grepCmd := exec.Command("sh", "-c", "grep -r 'AuthURL' /var/log/ 2>/dev/null | grep -o 'https://[^ ]*' | tail -1")
+		gctx, gcancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer gcancel()
+		grepCmd := exec.CommandContext(gctx, "sh", "-c", "grep -r 'AuthURL' /var/log/ 2>/dev/null | grep -o 'https://[^ ]*' | tail -1")
 		grepOutput, _ := grepCmd.Output()
 		if url := strings.TrimSpace(string(grepOutput)); url != "" {
 			authURL = url

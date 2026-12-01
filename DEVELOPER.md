@@ -101,7 +101,7 @@ All settings are environment variables.
 | `IP_OPTIONS_FILTER`     | `true`         | Drop inbound IPv4 packets with IP options inside the container (CVE-2026-98432 hardening) |
 | `PANEL_BLOCK_VPN`       | `false`        | Set `true` to block VPN clients from reaching the panel port on `wg0` (use when the panel is only meant to be reached through your reverse proxy) |
 | `WIREGUARD_AUTO_UPDATE` | `true`         | Default for automatic WireGuard tools updates (System page toggle overrides it) |
-| `TRUSTED_PROXIES`       | loopback + private ranges | Comma separated CIDRs allowed to set `X-Forwarded-For` |
+| `TRUSTED_PROXIES`       | loopback, 172.16/12, 192.168/16 | Comma separated CIDRs allowed to set `X-Forwarded-For`. `10.0.0.0/8` is excluded so VPN clients cannot forge it; add your proxy network here if it lives in 10.x |
 | `TZ`                    | `UTC`          | Timezone |
 
 ### Custom VPN subnet

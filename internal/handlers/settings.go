@@ -86,6 +86,15 @@ func (h *SettingsHandler) UpdateSettings(c *gin.Context) {
 		}
 	}
 
+	if req.DNS != nil && !validDNSList(*req.DNS) {
+		c.JSON(http.StatusBadRequest, models.ErrorResponse{Error: "DNS must be a comma-separated list of IP addresses or hostnames"})
+		return
+	}
+	if req.AllowedIPs != nil && !validCIDRList(*req.AllowedIPs) {
+		c.JSON(http.StatusBadRequest, models.ErrorResponse{Error: "AllowedIPs must be a comma-separated list of IPs or CIDR ranges"})
+		return
+	}
+
 	// Login page appearance (validated as a whole before anything is stored)
 	if err := saveLoginPage(&req); err != nil {
 		c.JSON(http.StatusBadRequest, models.ErrorResponse{Error: err.Error()})
@@ -104,15 +113,6 @@ func (h *SettingsHandler) UpdateSettings(c *gin.Context) {
 			return
 		}
 		h.config.WireGuard.EndpointHost = host
-	}
-
-	if req.DNS != nil && !validDNSList(*req.DNS) {
-		c.JSON(http.StatusBadRequest, models.ErrorResponse{Error: "DNS must be a comma-separated list of IP addresses"})
-		return
-	}
-	if req.AllowedIPs != nil && !validCIDRList(*req.AllowedIPs) {
-		c.JSON(http.StatusBadRequest, models.ErrorResponse{Error: "AllowedIPs must be a comma-separated list of IPs or CIDR ranges"})
-		return
 	}
 
 	// Update DNS

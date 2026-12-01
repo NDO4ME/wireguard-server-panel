@@ -396,6 +396,8 @@ func (u *Updater) Apply(ctx context.Context, auto bool) (*Result, error) {
 			log.Printf("wireguard: no file snapshot for rollback: %v", serr)
 		}
 	}
+	// A shutdown must not kill dpkg half way or stop the rollback.
+	ctx = context.WithoutCancel(ctx)
 	u.exclusive(func() {
 		peersBefore := u.peerCount()
 		if applyErr = aptInstall(ctx, cand, false); applyErr == nil {

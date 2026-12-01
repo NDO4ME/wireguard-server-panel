@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"net/netip"
 	"os/exec"
 	"strings"
 	"time"
@@ -346,15 +347,37 @@ func (m *Manager) SetupRouting(wgNetwork string) error {
 	return nil
 }
 
+func hasPair(f []string, flag, val string) bool {
+	for i := 0; i+1 < len(f); i++ {
+		if f[i] == flag && f[i+1] == val {
+			return true
+		}
+	}
+	return false
+}
+
 // ClearRouting removes Tailscale routing rules
 func (m *Manager) ClearRouting(wgNetwork string) error {
+	if _, err := netip.ParsePrefix(wgNetwork); err != nil {
+		return fmt.Errorf("invalid VPN subnet %q", wgNetwork)
+	}
 	// Remove forwarding rules
 	exec.Command("iptables", "-D", "FORWARD", "-s", wgNetwork, "-o", "tailscale0", "-j", "ACCEPT").Run()
 	exec.Command("iptables", "-D", "FORWARD", "-i", "tailscale0", "-d", wgNetwork, "-m", "state", "--state", "RELATED,ESTABLISHED", "-j", "ACCEPT").Run()
 
-	// Remove NAT rules - we need to find and delete them
-	// This is a simplified version; production would need more robust cleanup
-	exec.Command("sh", "-c", fmt.Sprintf("iptables -t nat -S POSTROUTING | grep '%s.*tailscale0' | sed 's/-A/-D/' | xargs -I {} sh -c 'iptables -t nat {}'", wgNetwork)).Run()
+	// Remove the matching NAT rules: list them, then delete each by argv (no shell).
+	out, err := exec.Command("iptables", "-t", "nat", "-S", "POSTROUTING").Output()
+	if err != nil {
+		return nil
+	}
+	for _, line := range strings.Split(string(out), "\n") {
+		f := strings.Fields(line)
+		if len(f) < 2 || f[0] != "-A" || !hasPair(f, "-s", wgNetwork) || !hasPair(f, "-o", "tailscale0") {
+			continue
+		}
+		f[0] = "-D"
+		exec.Command("iptables", append([]string{"-t", "nat"}, f...)...).Run()
+	}
 
 	return nil
 }

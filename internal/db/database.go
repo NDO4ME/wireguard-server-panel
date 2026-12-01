@@ -194,7 +194,20 @@ func (d *Database) GetUserByAPIToken(token string) (*models.User, error) {
 // UpdateUserAPIToken updates the user's API token
 // Backup writes a consistent snapshot of the database to dest (which must not exist).
 func (d *Database) Backup(dest string) error {
-	_, err := d.conn.Exec("VACUUM INTO ?", dest)
+	if _, err := d.conn.Exec("VACUUM INTO ?", dest); err != nil {
+		return err
+	}
+	// The copy must not carry live credentials: drop sessions and the API token
+	// (a fresh token is generated on the next start of a restored database).
+	cp, err := sql.Open("sqlite3", dest)
+	if err != nil {
+		return err
+	}
+	defer cp.Close()
+	if _, err := cp.Exec("DELETE FROM refresh_tokens"); err != nil {
+		return err
+	}
+	_, err = cp.Exec("UPDATE users SET api_token = ''")
 	return err
 }
 

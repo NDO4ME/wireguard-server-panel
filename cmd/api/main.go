@@ -340,7 +340,9 @@ func trustedProxies() []string {
 		}
 		return out
 	}
-	return []string{"127.0.0.0/8", "::1/128", "10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16"}
+	// 10.0.0.0/8 is left out on purpose: the VPN subnet lives there and VPN clients
+	// must never be able to forge X-Forwarded-For. Set TRUSTED_PROXIES to add more.
+	return []string{"127.0.0.0/8", "::1/128", "172.16.0.0/12", "192.168.0.0/16"}
 }
 
 // ensureAPIToken makes sure the admin has a random API token. Tokens derived from

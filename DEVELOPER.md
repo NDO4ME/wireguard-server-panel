@@ -9,7 +9,7 @@ Full reference for installing, configuring, updating, securing and developing th
 - [Tailscale](#tailscale) · [WireGuard tools updates](#wireguard-tools-updates)
 - [Updating](#updating) · [Rolling back](#roll-back) · [Migrating from the old image](#migrating-from-the-old-layerwebwireguard-panel-image)
 - [Operations](#operations) · [Reverse proxy (Caddy)](#reverse-proxy-caddy) · [Backup and restore](#backup-and-restore)
-- [Troubleshooting](#troubleshooting) · [Security notes](#security-notes)
+- [Troubleshooting](#troubleshooting) · [Security notes](#security-notes) · [DNS server](#dns-server)
 - [Architecture](#architecture) · [Development](#development) · [CI/CD](#cicd)
 
 ## Features
@@ -93,7 +93,7 @@ All settings are environment variables.
 | `ADMIN_PASSWORD`        | random         | Initial admin password (a weak default is refused) |
 | `WG_HOST`               | auto-detected  | Public IP or hostname used in client configs |
 | `WG_NETWORK`            | `10.8.0.0/24`  | VPN subnet, a private `/24` such as `10.8.1.0/24` (up to 253 clients). Chosen on the first start only; see [Custom VPN subnet](#custom-vpn-subnet) |
-| `WG_DNS`                | `1.1.1.1`      | DNS pushed to clients |
+| `WG_DNS`                | `auto`         | DNS pushed to clients. `auto`: the panel's own DNS server (`10.8.0.1`) on a new installation, `1.1.1.1` on an upgraded one |
 | `WG_PORT`               | `51820`        | WireGuard listen port inside the container |
 | `WG_PUBLIC_PORT`        | `1881`         | UDP port clients connect to (host side of `-p`) |
 | `PANEL_PORT`            | `1881`         | Panel HTTP port |
@@ -389,6 +389,19 @@ docker start wireguardpanel   # new admin is created from ADMIN_PASSWORD
 - **Container does not start** – check `docker logs wireguardpanel`; the usual causes are a busy port, a missing `NET_ADMIN` capability or a kernel without WireGuard.
 - **Clients cannot connect** – allow UDP `1881` in the firewall, verify `wg show`, and check that the client endpoint matches `WG_HOST` and `WG_PUBLIC_PORT`.
 - **Tailscale update unavailable** – the Version & updates panel states the reason (not root, apt repository missing, externally managed daemon).
+
+## DNS server
+
+The panel includes a small forwarding DNS server for VPN clients (**DNS** page).
+
+- It listens on the server's VPN address only (first address of the subnet, `10.8.0.1` by default), UDP and TCP port 53, and answers only clients from the VPN subnet. It is never published on the host.
+- New installations enable it and hand it to clients as their DNS (`WG_DNS=auto`). Upgraded installations keep their DNS; press **Use as client DNS** to switch, then download each client configuration (or scan the QR code) again.
+- Rules apply to a domain and its subdomains, the most specific one wins: **block** (answers `NXDOMAIN`), **allow** (exception to a broader block) or **forward** (send that domain to a specific DNS server, for example an internal one).
+- **Import list** takes plain domains, hosts files or adblock `||domain^` lines (up to 2 MB per import, 50 000 rules in total).
+- Allowed queries go to the upstream servers (default `1.1.1.1, 9.9.9.9`) as plain DNS. There is no cache and no DNSSEC validation of its own.
+- The optional query view keeps the last 200 queries in memory; nothing is written to disk.
+- `AllowedIPs` must include the server address, otherwise clients cannot reach it.
+- Apps that use their own encrypted DNS (DoH) bypass these rules.
 
 ## Security notes
 

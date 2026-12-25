@@ -19,7 +19,7 @@ wireguard:
   interface: "wg0"
   server_public_key: ""
   server_endpoint: ""
-  dns: "1.1.1.1"
+  dns: "auto"
   allowed_ips: "0.0.0.0/0, ::/0"
   subnet: "10.8.0.0/24"
   config_path: "/etc/wireguard/wg0.conf"

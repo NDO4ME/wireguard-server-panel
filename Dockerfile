@@ -92,7 +92,7 @@ EXPOSE 51820/udp
 ENV WG_HOST="" \
     WG_PORT=51820 \
     WG_NETWORK="10.8.0.0/24" \
-    WG_DNS="1.1.1.1" \
+    WG_DNS="auto" \
     PANEL_PORT=1881 \
     DATABASE_PATH="/data/db/wireguard.db" \
     GODEBUG="multipathtcp=0" \

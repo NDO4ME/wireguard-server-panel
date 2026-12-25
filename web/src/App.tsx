@@ -7,6 +7,7 @@ import Clients from './pages/Clients'
 import Settings from './pages/Settings'
 import TailscalePage from './pages/Tailscale'
 import SystemPage from './pages/System'
+import DnsPage from './pages/Dns'
 import ApiAccess from './pages/ApiAccess'
 
 function App() {
@@ -44,6 +45,7 @@ function App() {
         />
         <Route path="/" element={guard(<Clients onLogout={logout} />)} />
         <Route path="/tailscale" element={guard(<TailscalePage onLogout={logout} />)} />
+        <Route path="/dns" element={guard(<DnsPage onLogout={logout} />)} />
         <Route path="/system" element={guard(<SystemPage onLogout={logout} />)} />
         <Route path="/api-access" element={guard(<ApiAccess onLogout={logout} />)} />
         <Route path="/settings" element={guard(<Settings onLogout={logout} />)} />

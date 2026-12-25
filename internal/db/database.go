@@ -101,6 +101,12 @@ func (d *Database) migrate() error {
 			connected_at DATETIME DEFAULT CURRENT_TIMESTAMP,
 			FOREIGN KEY (peer_id) REFERENCES peers(id) ON DELETE CASCADE
 		)`,
+		`CREATE TABLE IF NOT EXISTS dns_rules (
+			id INTEGER PRIMARY KEY AUTOINCREMENT,
+			domain TEXT NOT NULL UNIQUE,
+			action TEXT NOT NULL,
+			upstream TEXT NOT NULL DEFAULT ''
+		)`,
 		`CREATE INDEX IF NOT EXISTS idx_peers_assigned_ip ON peers(assigned_ip)`,
 		`CREATE INDEX IF NOT EXISTS idx_refresh_tokens_token ON refresh_tokens(token)`,
 		`CREATE INDEX IF NOT EXISTS idx_connection_logs_peer_id ON connection_logs(peer_id)`,

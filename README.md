@@ -22,6 +22,7 @@ One container. Automatic updates. Secure by default.
 | | |
 |---|---|
 | **Clients in seconds** | Create a client, scan the QR code or download the config. Set an optional expiry date and a note; expired clients are switched off automatically. |
+| **Built-in DNS server** | Block, allow or redirect domains for your VPN clients, with list import and a live query view. [Details](DEVELOPER.md#dns-server) |
 | **Tailscale included** | Route your VPN clients into your tailnet, advertise subnets, become an exit node, or raise the shields, all from the panel. [Details](DEVELOPER.md#tailscale) |
 | **Stays up to date** | WireGuard tools and Tailscale update themselves from the official stable channels. Tunnels stay connected and a failed update rolls back on its own. [How it works](DEVELOPER.md#automatic-updates) |
 | **Secure by default** | Listens on localhost only, random admin password, random API token, hardened container, activity log. [Security](DEVELOPER.md#security-notes) |

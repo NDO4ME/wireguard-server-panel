@@ -265,6 +265,39 @@ class ApiClient {
     return logs || [];
   }
 
+  // DNS server
+  async getDns(q = ''): Promise<DnsState> {
+    return this.request<DnsState>(`/dns?q=${encodeURIComponent(q)}`);
+  }
+
+  async updateDns(data: { enabled?: boolean; log_queries?: boolean; upstreams?: string }): Promise<void> {
+    await this.request('/dns', { method: 'PUT', body: JSON.stringify(data) });
+  }
+
+  async useDnsForClients(): Promise<void> {
+    await this.request('/dns/use-for-clients', { method: 'POST' });
+  }
+
+  async getDnsQueries(): Promise<DnsQuery[]> {
+    return this.request<DnsQuery[]>('/dns/queries');
+  }
+
+  async saveDnsRule(domain: string, action: DnsAction, upstream = ''): Promise<void> {
+    await this.request('/dns/rules', { method: 'POST', body: JSON.stringify({ domain, action, upstream }) });
+  }
+
+  async importDnsRules(action: DnsAction, text: string): Promise<{ added: number; skipped: number; existing: number }> {
+    return this.request('/dns/rules/import', { method: 'POST', body: JSON.stringify({ action, text }) });
+  }
+
+  async deleteDnsRule(id: number): Promise<void> {
+    await this.request(`/dns/rules/${id}`, { method: 'DELETE' });
+  }
+
+  async deleteDnsRules(action: DnsAction): Promise<void> {
+    await this.request(`/dns/rules?action=${action}`, { method: 'DELETE' });
+  }
+
   // System / WireGuard tools
   async getSystemStatus(): Promise<SystemStatus> {
     return this.request<SystemStatus>('/system/status');
@@ -527,3 +560,34 @@ interface ConnectionLog {
 
 export const api = new ApiClient();
 export type { AuditEntry, TailscalePrefs, SystemStatus, WireGuardUpdateStatus, LoginPageConfig, UpdateSettingsRequest, Peer, ApiError, Settings, ConnectionLog, TailscaleStatus, TailscalePeer, TailscaleRoute, TailscaleConnectResponse, TailscaleResponse, TailscaleUpdateStatus, TailscaleUpdateResult };
+
+export type DnsAction = 'block' | 'allow' | 'forward';
+
+export interface DnsRule {
+  id: number;
+  domain: string;
+  action: DnsAction;
+  upstream?: string;
+}
+
+export interface DnsState {
+  enabled: boolean;
+  log_queries: boolean;
+  upstreams: string;
+  server_ip: string;
+  client_dns: string;
+  used_by_new: boolean;
+  routed: boolean;
+  stats: { listening: boolean; address: string; error?: string; total: number; blocked: number; failed: number };
+  rules: DnsRule[];
+  rules_matched: number;
+  rules_total: number;
+}
+
+export interface DnsQuery {
+  time: string;
+  client: string;
+  name: string;
+  type: string;
+  result: 'forwarded' | 'blocked' | 'failed';
+}

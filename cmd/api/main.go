@@ -9,6 +9,7 @@ import (
 	"context"
 	"fmt"
 	"log"
+	"net"
 	"net/http"
 	"net/netip"
 	"os"
@@ -26,6 +27,7 @@ import (
 	"github.com/ndo4me/wireguard-server-panel/internal/db"
 	"github.com/ndo4me/wireguard-server-panel/internal/handlers"
 	"github.com/ndo4me/wireguard-server-panel/internal/middleware"
+	"github.com/ndo4me/wireguard-server-panel/pkg/dnsserver"
 	"github.com/ndo4me/wireguard-server-panel/pkg/tailscale"
 	"github.com/ndo4me/wireguard-server-panel/pkg/wgmanager"
 	"github.com/ndo4me/wireguard-server-panel/pkg/wgserver"
@@ -54,6 +56,9 @@ func main() {
 	}
 	defer database.Close()
 
+	// Recorded before the admin user is created: it decides first-install defaults.
+	fresh := isFreshInstall(cfg)
+
 	// Create admin user if it doesn't exist
 	if err := ensureAdminUser(cfg); err != nil {
 		log.Fatalf("Failed to create admin user: %v", err)
@@ -67,6 +72,8 @@ func main() {
 	}
 
 	lockSubnet(cfg)
+	vpnSubnet, serverIP := vpnAddresses(cfg.WireGuard.Subnet)
+	applyDNSDefaults(cfg, fresh, serverIP)
 	warnPeersOutsideSubnet(cfg.WireGuard.Subnet)
 
 	if err := ensureAPIToken(cfg); err != nil {
@@ -94,6 +101,13 @@ func main() {
 		if err := wgManager.SyncPeersToInterface(peers); err != nil {
 			log.Printf("Warning: Failed to sync peers: %v", err)
 		}
+	}
+
+	// DNS server for VPN clients, bound to the VPN address only
+	dnsSrv := dnsserver.New(net.JoinHostPort(serverIP.String(), "53"), vpnSubnet)
+	dnsHandler := handlers.NewDNSHandler(cfg, dnsSrv, serverIP.String())
+	if err := dnsHandler.Reload(); err != nil {
+		log.Printf("Warning: failed to load DNS settings: %v", err)
 	}
 
 	// Set Gin mode to release for production (no debug logs)
@@ -183,6 +197,19 @@ func main() {
 				sysGroup.PUT("/wireguard/update/auto", systemHandler.SetWireGuardAutoUpdate)
 			}
 
+			// DNS server
+			dnsGroup := protected.Group("/dns")
+			{
+				dnsGroup.GET("", dnsHandler.Get)
+				dnsGroup.PUT("", dnsHandler.Update)
+				dnsGroup.POST("/use-for-clients", dnsHandler.UseForClients)
+				dnsGroup.GET("/queries", dnsHandler.Queries)
+				dnsGroup.POST("/rules", dnsHandler.SaveRule)
+				dnsGroup.POST("/rules/import", dnsHandler.ImportRules)
+				dnsGroup.DELETE("/rules", dnsHandler.DeleteRules)
+				dnsGroup.DELETE("/rules/:id", dnsHandler.DeleteRule)
+			}
+
 			// Tailscale
 			tsGroup := protected.Group("/tailscale")
 			{
@@ -230,7 +257,11 @@ func main() {
 
 	// Supervise tailscaled (Docker) and run the Tailscale auto-updater
 	var bg sync.WaitGroup
-	bg.Add(2)
+	bg.Add(3)
+	go func() {
+		defer bg.Done()
+		dnsSrv.Run(ctx)
+	}()
 	go func() {
 		defer bg.Done()
 		tsManager.RunDaemon(ctx)
@@ -470,6 +501,48 @@ func autoConfigureWireGuard(cfg *config.Config) error {
 	}
 
 	return nil
+}
+
+// isFreshInstall reports whether no admin user and no clients exist yet.
+func isFreshInstall(cfg *config.Config) bool {
+	for _, name := range []string{cfg.Admin.Username, "layerweb"} {
+		if exists, err := db.DB.UserExists(name); err != nil || exists {
+			return false
+		}
+	}
+	peers, err := db.DB.GetAllPeers()
+	return err == nil && len(peers) == 0
+}
+
+// vpnAddresses returns the VPN subnet and the server's own address in it.
+func vpnAddresses(subnet string) (netip.Prefix, netip.Addr) {
+	p, err := netip.ParsePrefix(subnet)
+	if err != nil { // CheckSubnet already rejected this
+		log.Fatalf("Invalid VPN subnet %q: %v", subnet, err)
+	}
+	return p, p.Masked().Addr().Next()
+}
+
+// applyDNSDefaults resolves WG_DNS=auto. New installations use the panel's own
+// DNS server; upgraded ones keep 1.1.1.1 and the server stays off until enabled.
+func applyDNSDefaults(cfg *config.Config, fresh bool, serverIP netip.Addr) {
+	auto := cfg.WireGuard.DNS == "auto"
+	if auto {
+		cfg.WireGuard.DNS = "1.1.1.1"
+	}
+	if !fresh {
+		return
+	}
+	if err := db.DB.SetSetting("dns_enabled", "true"); err != nil {
+		log.Printf("Warning: could not enable the DNS server: %v", err)
+		return
+	}
+	if auto {
+		cfg.WireGuard.DNS = serverIP.String()
+		if err := db.DB.SetSetting("dns", cfg.WireGuard.DNS); err != nil {
+			log.Printf("Warning: could not store the client DNS: %v", err)
+		}
+	}
 }
 
 // restoreTailscaleRouting re-applies the WireGuard -> Tailscale iptables rules

@@ -460,7 +460,9 @@ func (s *Server) forward(ctx context.Context, f *pending, network string) []byte
 		}
 		resp, err := exchange(qctx, network, up, f.msg, f.q)
 		if err != nil {
-			s.markDown(up)
+			if ctx.Err() == nil { // not our own shutdown
+				s.markDown(up)
+			}
 			continue
 		}
 		s.markUp(up)

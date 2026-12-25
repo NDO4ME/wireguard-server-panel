@@ -13,6 +13,11 @@ const TYPES: Record<DnsAction, { label: string; badge: string; value?: string; p
 }
 const ORDER: DnsAction[] = ['block', 'address', 'forward', 'allow']
 
+// shownTarget hides the default port of a forward rule. Address rules are shown
+// as stored: an IPv6 address may well end in ":53".
+const shownTarget = (r: DnsRule) =>
+  r.action === 'forward' ? (r.target ?? '').replace(/^\[(.*)\]:53$|:53$/, '$1') : r.target ?? ''
+
 const RESULT: Record<DnsQuery['result'], string> = {
   blocked: 'badge failed',
   answered: 'badge info',
@@ -95,7 +100,7 @@ export default function DnsPage({ onLogout }: { onLogout: () => void }) {
     setEditing(r.domain)
     setDomain(r.domain)
     setAction(r.action)
-    setTarget((r.target ?? '').replace(/:53$/, ''))
+    setTarget(shownTarget(r))
     document.getElementById('dns-rule-form')?.scrollIntoView({ block: 'nearest' })
   }
 
@@ -211,7 +216,7 @@ export default function DnsPage({ onLogout }: { onLogout: () => void }) {
                       <tr key={r.id} className={editing === r.domain ? 'is-editing' : undefined}>
                         <td className="mono">{r.domain}</td>
                         <td><span className={TYPES[r.action].badge}>{TYPES[r.action].label}</span></td>
-                        <td className="mono">{r.target?.replace(/:53$/, '') || '—'}</td>
+                        <td className="mono">{shownTarget(r) || '—'}</td>
                         <td className="actions-cell">
                           <button type="button" className="btn btn-ghost btn-icon btn-sm" aria-label={`Edit rule for ${r.domain}`} onClick={() => edit(r)}><Icon name="edit" /></button>
                           <button type="button" className="btn btn-ghost btn-icon btn-sm btn-danger" aria-label={`Delete rule for ${r.domain}`} disabled={busy} onClick={async () => { if (await run(() => api.deleteDnsRule(r.id)) && editing === r.domain) resetForm() }}><Icon name="trash" /></button>

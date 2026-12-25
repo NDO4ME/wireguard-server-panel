@@ -55,6 +55,8 @@ func (h *DNSHandler) upstreamsFrom(dns string) string {
 		p = strings.TrimSpace(p)
 		if u, err := dnsserver.ParseUpstream(p); err == nil && h.notSelf(u) == nil && len(out) < 4 {
 			out = append(out, p)
+		} else if p != "" && p != "auto" && p != h.serverIP {
+			log.Printf("dns: previous client DNS entry %q cannot be an upstream; dropped", p)
 		}
 	}
 	if len(out) == 0 {

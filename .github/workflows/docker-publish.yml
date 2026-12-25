@@ -56,6 +56,26 @@ jobs:
             type=semver,pattern={{major}}.{{minor}}
             type=sha,format=short,enable={{is_default_branch}}
 
+      # Nothing is published unless the image passes an end-to-end test with a
+      # real WireGuard client, including an upgrade of older data.
+      - name: Build for testing
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          platforms: linux/amd64
+          load: true
+          tags: wireguard-server-panel:test
+          build-args: |
+            APP_VERSION=${{ github.ref_name }}
+          cache-from: type=gha
+          # the publish step below reuses these layers: it ships what was tested
+          cache-to: type=gha,mode=max
+          provenance: false
+          pull: true
+
+      - name: Smoke test
+        run: ./scripts/smoke-test.sh wireguard-server-panel:test ghcr.io/ndo4me/wireguard-server-panel:sha-9f5a091
+
       - name: Build and push
         uses: docker/build-push-action@v6
         with:
@@ -69,4 +89,3 @@ jobs:
           cache-from: type=gha
           cache-to: type=gha,mode=max
           provenance: false
-          pull: true

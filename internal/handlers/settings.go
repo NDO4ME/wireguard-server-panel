@@ -3,7 +3,6 @@ package handlers
 import (
 	"net/http"
 	"net/netip"
-	"regexp"
 	"strings"
 
 	"github.com/gin-gonic/gin"
@@ -32,11 +31,8 @@ func (h *SettingsHandler) GetSettings(c *gin.Context) {
 		return
 	}
 
-	// Default values
+	// The built-in DNS server's address; a stored "dns" value only seeds its upstreams.
 	dns := h.config.WireGuard.DNS
-	if val, ok := settings["dns"]; ok {
-		dns = val
-	}
 
 	allowedIPs := h.config.WireGuard.AllowedIPs
 	if val, ok := settings["allowed_ips"]; ok && val != "" {
@@ -86,19 +82,11 @@ func (h *SettingsHandler) UpdateSettings(c *gin.Context) {
 		}
 	}
 
-	if req.DNS != nil && !validDNSList(*req.DNS) {
-		c.JSON(http.StatusBadRequest, models.ErrorResponse{Error: "DNS must be a comma-separated list of IP addresses or hostnames"})
-		return
-	}
 	if req.AllowedIPs != nil && !validCIDRList(*req.AllowedIPs) {
 		c.JSON(http.StatusBadRequest, models.ErrorResponse{Error: "AllowedIPs must be a comma-separated list of IPs or CIDR ranges"})
 		return
 	}
 
-	if req.DNS != nil && dnsNamesDisabledServer(*req.DNS, h.config.WireGuard.Subnet) {
-		c.JSON(http.StatusBadRequest, models.ErrorResponse{Error: "Enable the DNS server (DNS page) before giving its address to clients"})
-		return
-	}
 	// Login page appearance (validated as a whole before anything is stored)
 	if err := saveLoginPage(&req); err != nil {
 		c.JSON(http.StatusBadRequest, models.ErrorResponse{Error: err.Error()})
@@ -117,18 +105,6 @@ func (h *SettingsHandler) UpdateSettings(c *gin.Context) {
 			return
 		}
 		h.config.WireGuard.EndpointHost = host
-	}
-
-	// Update DNS
-	if req.DNS != nil {
-		if err := db.DB.SetSetting("dns", *req.DNS); err != nil {
-			c.JSON(http.StatusInternalServerError, models.ErrorResponse{
-				Error: "Failed to update DNS",
-			})
-			return
-		}
-		// Update config in memory
-		h.config.WireGuard.DNS = *req.DNS
 	}
 
 	// Update AllowedIPs
@@ -236,24 +212,6 @@ func (h *SettingsHandler) GetPeerLogs(c *gin.Context) {
 	c.JSON(http.StatusOK, logs)
 }
 
-// validDNSList accepts an empty value (no DNS line) or comma-separated IPs/hostnames. Anything
-// else, notably line breaks, could inject directives into generated client configs.
-func validDNSList(v string) bool {
-	if strings.TrimSpace(v) == "" {
-		return true
-	}
-	for _, p := range strings.Split(v, ",") {
-		p = strings.TrimSpace(p)
-		if _, err := netip.ParseAddr(p); err != nil && !dnsHostRe.MatchString(p) {
-			return false
-		}
-	}
-	return true
-}
-
-// dnsHostRe covers the search-domain/hostname form WireGuard also accepts.
-var dnsHostRe = regexp.MustCompile(`^[A-Za-z0-9]([A-Za-z0-9.-]{0,251}[A-Za-z0-9])?$`)
-
 func validCIDRList(v string) bool {
 	if strings.TrimSpace(v) == "" {
 		return false
@@ -267,21 +225,4 @@ func validCIDRList(v string) bool {
 		}
 	}
 	return true
-}
-
-// dnsNamesDisabledServer reports whether v hands clients the panel's own DNS
-// address while that server is switched off.
-func dnsNamesDisabledServer(v, subnet string) bool {
-	p, err := netip.ParsePrefix(subnet)
-	if err != nil {
-		return false
-	}
-	own := p.Masked().Addr().Next()
-	for _, part := range strings.Split(v, ",") {
-		if a, err := netip.ParseAddr(strings.TrimSpace(part)); err == nil && a == own {
-			on, err := db.DB.GetSetting("dns_enabled")
-			return err == nil && on != "true"
-		}
-	}
-	return false
 }

@@ -94,10 +94,10 @@ func TestServerRulesAndForwarding(t *testing.T) {
 	l.Close()
 
 	s := New(addr, netip.MustParsePrefix("10.8.0.0/24"))
-	s.Apply(Config{Enabled: true, LogQuery: true, Upstreams: []string{up}, Rules: []Rule{
+	s.Apply(Config{LogQuery: true, Upstreams: []string{up}, Rules: []Rule{
 		{Domain: "ads.test", Action: ActionBlock},
 		{Domain: "ok.ads.test", Action: ActionAllow},
-		{Domain: "dead.test", Action: ActionForward, Upstream: "127.0.0.1:1"},
+		{Domain: "dead.test", Action: ActionForward, Target: "127.0.0.1:1"},
 	}})
 	ctx, cancel := context.WithCancel(context.Background())
 	done := make(chan struct{})
@@ -125,18 +125,36 @@ func TestServerRulesAndForwarding(t *testing.T) {
 		t.Errorf("stats %+v, log %d", st, len(s.Queries()))
 	}
 
-	s.Apply(Config{Enabled: false})
-	for i := 0; i < 100 && s.Stats().Listening; i++ {
+	// A socket that stops serving on its own is reopened.
+	s.mu.RLock()
+	old := s.udp
+	s.mu.RUnlock()
+	old.Close()
+	for i := 0; i < 300; i++ {
+		s.mu.RLock()
+		reopened := s.udp != nil && s.udp != old && s.listening
+		s.mu.RUnlock()
+		if reopened {
+			break
+		}
 		time.Sleep(10 * time.Millisecond)
 	}
-	if s.Stats().Listening || len(s.Queries()) != 0 {
-		t.Error("disable should close the listener and drop the log")
+	if got := query(t, "udp", addr, "example.test.").RCode; got != dnsmessage.RCodeSuccess {
+		t.Errorf("after restart: rcode %v", got)
+	}
+
+	s.Apply(Config{Upstreams: []string{up}})
+	if len(s.Queries()) != 0 {
+		t.Error("turning the log off should drop it")
 	}
 	cancel()
 	select {
 	case <-done:
 	case <-time.After(3 * time.Second):
 		t.Fatal("Run did not return")
+	}
+	if s.Stats().Listening {
+		t.Error("still listening after Run returned")
 	}
 }
 
@@ -182,5 +200,27 @@ func TestDeadUpstreamIsSkippedAndTriedLast(t *testing.T) {
 	}
 	if !s.acquire(s.udpUse, "c", 1) || s.acquire(s.udpUse, "c", 1) {
 		t.Error("per-client limit not enforced")
+	}
+}
+
+func TestAddressRule(t *testing.T) {
+	h := dnsmessage.Header{ID: 7, RecursionDesired: true}
+	for typ, want := range map[dnsmessage.Type]int{dnsmessage.TypeA: 2, dnsmessage.TypeAAAA: 1, dnsmessage.TypeMX: 0} {
+		q := dnsmessage.Question{Name: dnsmessage.MustNewName("www.aaa.test."), Type: typ, Class: dnsmessage.ClassINET}
+		var m dnsmessage.Message
+		if err := m.Unpack(addressReply(h, q, "192.0.2.1, fd00::1, 192.0.2.2")); err != nil {
+			t.Fatal(err)
+		}
+		if m.ID != 7 || m.RCode != dnsmessage.RCodeSuccess || len(m.Answers) != want {
+			t.Errorf("%v: id %d rcode %v answers %d, want %d", typ, m.ID, m.RCode, len(m.Answers), want)
+		}
+	}
+	if got, err := ParseAddresses(" 192.0.2.1 ,::ffff:192.0.2.2"); err != nil || got != "192.0.2.1, 192.0.2.2" {
+		t.Errorf("parsed %q %v", got, err)
+	}
+	for _, bad := range []string{"", "aaa.com", "fe80::1%wg0"} {
+		if _, err := ParseAddresses(bad); err == nil {
+			t.Errorf("%q should be rejected", bad)
+		}
 	}
 }

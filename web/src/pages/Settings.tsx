@@ -13,7 +13,6 @@ export default function Settings({ onLogout }: { onLogout: () => void }) {
   const [message, setMessage] = useState<{ kind: 'ok' | 'err'; text: string } | null>(null)
 
   const [endpointHost, setEndpointHost] = useState('')
-  const [dns, setDns] = useState('')
   const [allowedIPs, setAllowedIPs] = useState('')
   const [loggingEnabled, setLoggingEnabled] = useState(false)
   const [newPassword, setNewPassword] = useState('')
@@ -29,7 +28,6 @@ export default function Settings({ onLogout }: { onLogout: () => void }) {
       const data = await api.getSettings()
       setSettings(data)
       setEndpointHost(data.endpoint_host)
-      setDns(data.dns)
       setAllowedIPs(data.allowed_ips)
       setLoggingEnabled(data.logging_enabled)
       setLoginTitle(data.login_title)
@@ -50,7 +48,7 @@ export default function Settings({ onLogout }: { onLogout: () => void }) {
 
   const dirty =
     !!settings &&
-    (endpointHost !== settings.endpoint_host || dns !== settings.dns || allowedIPs !== settings.allowed_ips || loggingEnabled !== settings.logging_enabled || newPassword !== '' ||
+    (endpointHost !== settings.endpoint_host || allowedIPs !== settings.allowed_ips || loggingEnabled !== settings.logging_enabled || newPassword !== '' ||
       loginTitle !== settings.login_title || loginHeading !== settings.login_heading || loginLogo !== settings.login_logo || loginAccent !== settings.login_accent)
 
   const downloadBackup = async () => {
@@ -80,7 +78,6 @@ export default function Settings({ onLogout }: { onLogout: () => void }) {
 
     const update: UpdateSettingsRequest = {}
     if (endpointHost !== settings?.endpoint_host) update.endpoint_host = endpointHost.trim()
-    if (dns !== settings?.dns) update.dns = dns
     if (allowedIPs !== settings?.allowed_ips) update.allowed_ips = allowedIPs
     if (loggingEnabled !== settings?.logging_enabled) update.logging_enabled = loggingEnabled
     if (loginTitle !== settings?.login_title) update.login_title = loginTitle
@@ -157,9 +154,9 @@ export default function Settings({ onLogout }: { onLogout: () => void }) {
                   </span>
                 </label>
                 <label className="field">
-                  <span className="lbl">DNS servers</span>
-                  <input type="text" value={dns} onChange={e => setDns(e.target.value)} placeholder="1.1.1.1, 8.8.8.8" />
-                  <span className="hint">Written into every client config. Comma separated. Leave empty to omit the DNS line so clients keep their own resolver.</span>
+                  <span className="lbl">Client DNS</span>
+                  <input type="text" value={settings?.dns ?? ''} readOnly />
+                  <span className="hint">Fixed: every client config uses the built-in DNS server. Manage domains and upstream servers on the DNS page.</span>
                 </label>
                 <label className="field">
                   <span className="lbl">Allowed IPs</span>

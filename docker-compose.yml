@@ -42,6 +42,7 @@ services:
       # VPN network settings
       - WG_PORT=51820
       - WG_NETWORK=${WG_NETWORK:-10.8.0.0/24}
+      # Initial upstream servers of the built-in DNS server (optional)
       - WG_DNS=${WG_DNS:-auto}
       # Panel settings
       - PANEL_PORT=1881

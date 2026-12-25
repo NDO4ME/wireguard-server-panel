@@ -1,5 +1,5 @@
 // Package dnsserver is a small forwarding DNS resolver for VPN clients: it
-// blocks or allows domains, sends chosen domains to a specific upstream and
+// blocks or allows domains, answers chosen domains with fixed addresses, sends chosen domains to a specific upstream and
 // forwards everything else.
 package dnsserver
 
@@ -15,6 +15,7 @@ const (
 	ActionBlock   = "block"
 	ActionAllow   = "allow"
 	ActionForward = "forward"
+	ActionAddress = "address" // answer with fixed A/AAAA records
 
 	// MaxRules bounds memory use.
 	MaxRules = 50000
@@ -22,10 +23,10 @@ const (
 
 // Rule applies to a domain and all of its subdomains. The most specific rule wins.
 type Rule struct {
-	ID       int64  `json:"id"`
-	Domain   string `json:"domain"`
-	Action   string `json:"action"`
-	Upstream string `json:"upstream,omitempty"`
+	ID     int64  `json:"id"`
+	Domain string `json:"domain"`
+	Action string `json:"action"`
+	Target string `json:"target,omitempty"` // forward: "ip:port", address: "ip, ip"
 }
 
 var errDomain = errors.New("invalid domain name (use example.com; international names in punycode form)")
@@ -52,6 +53,25 @@ func NormalizeDomain(s string) (string, error) {
 		return "", errDomain
 	}
 	return s, nil
+}
+
+// ParseAddresses parses the comma separated IPs of an address rule (1 to 8).
+func ParseAddresses(s string) (string, error) {
+	var out []string
+	for _, p := range strings.Split(s, ",") {
+		if p = strings.TrimSpace(p); p == "" {
+			continue
+		}
+		a, err := netip.ParseAddr(p)
+		if err != nil || a.Zone() != "" {
+			return "", errors.New("enter IP addresses (192.168.1.10 or fd00::10)")
+		}
+		out = append(out, a.Unmap().String())
+	}
+	if len(out) == 0 || len(out) > 8 {
+		return "", errors.New("enter between one and eight IP addresses")
+	}
+	return strings.Join(out, ", "), nil
 }
 
 // ParseUpstream accepts "IP" or "IP:port" and returns "ip:port".

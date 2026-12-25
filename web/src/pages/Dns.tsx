@@ -1,15 +1,21 @@
 import { useState, useEffect, useCallback, useRef, type FormEvent } from 'react'
 import { api } from '../api/client'
-import type { DnsAction, DnsQuery, DnsState } from '../api/client'
+import type { DnsAction, DnsQuery, DnsRule, DnsState } from '../api/client'
 import Layout from '../components/Layout'
 import Modal from '../components/Modal'
 import { Icon } from '../components/Icon'
 
-const BADGE: Record<string, string> = {
-  block: 'badge failed',
+const TYPES: Record<DnsAction, { label: string; badge: string; value?: string; placeholder: string; help: string }> = {
+  block: { label: 'Block', badge: 'badge failed', placeholder: 'Not needed', help: 'The name does not resolve (NXDOMAIN).' },
+  address: { label: 'A record', badge: 'badge success', value: 'IP address', placeholder: '192.168.1.10', help: 'Answers with your address. Separate several with commas; IPv6 addresses become AAAA records.' },
+  forward: { label: 'Forward', badge: 'badge info', value: 'DNS server', placeholder: '10.0.0.2', help: 'Sends queries for this domain to another DNS server, for example an internal one.' },
+  allow: { label: 'Allow', badge: 'badge', placeholder: 'Not needed', help: 'Exception: resolves normally even though a parent domain has a rule.' },
+}
+const ORDER: DnsAction[] = ['block', 'address', 'forward', 'allow']
+
+const RESULT: Record<DnsQuery['result'], string> = {
   blocked: 'badge failed',
-  allow: 'badge success',
-  forward: 'badge info',
+  answered: 'badge info',
   forwarded: 'badge success',
   failed: 'badge warning',
 }
@@ -23,9 +29,11 @@ export default function DnsPage({ onLogout }: { onLogout: () => void }) {
   const [busy, setBusy] = useState(false)
   const [search, setSearch] = useState('')
   const [upstreams, setUpstreams] = useState<string | null>(null) // null: not edited
+  const [tab, setTab] = useState<DnsAction | ''>('')
   const [domain, setDomain] = useState('')
   const [action, setAction] = useState<DnsAction>('block')
-  const [upstream, setUpstream] = useState('')
+  const [target, setTarget] = useState('')
+  const [editing, setEditing] = useState<string | null>(null) // domain of the rule being edited
   const [importing, setImporting] = useState(false)
   const [listText, setListText] = useState('')
   const [listAction, setListAction] = useState<DnsAction>('block')
@@ -42,7 +50,7 @@ export default function DnsPage({ onLogout }: { onLogout: () => void }) {
   const load = useCallback(async () => {
     const mine = ++seq.current
     try {
-      const state = await api.getDns(filter)
+      const state = await api.getDns(filter, tab)
       const recent = state.log_queries ? await api.getDnsQueries() : []
       if (mine !== seq.current) return // a newer request is on its way
       setDns(state)
@@ -53,7 +61,7 @@ export default function DnsPage({ onLogout }: { onLogout: () => void }) {
     } finally {
       setLoaded(true)
     }
-  }, [filter])
+  }, [filter, tab])
 
   useEffect(() => {
     load()
@@ -77,12 +85,23 @@ export default function DnsPage({ onLogout }: { onLogout: () => void }) {
     }
   }
 
-  const addRule = async (e: FormEvent) => {
+  const resetForm = () => {
+    setEditing(null)
+    setDomain('')
+    setTarget('')
+  }
+
+  const edit = (r: DnsRule) => {
+    setEditing(r.domain)
+    setDomain(r.domain)
+    setAction(r.action)
+    setTarget((r.target ?? '').replace(/:53$/, ''))
+    document.getElementById('dns-rule-form')?.scrollIntoView({ block: 'nearest' })
+  }
+
+  const saveRule = async (e: FormEvent) => {
     e.preventDefault()
-    if (await run(() => api.saveDnsRule(domain, action, action === 'forward' ? upstream : ''))) {
-      setDomain('')
-      setUpstream('')
-    }
+    if (await run(() => api.saveDnsRule(domain, action, TYPES[action].value ? target : ''))) resetForm()
   }
 
   const saveUpstreams = async (e: FormEvent) => {
@@ -122,16 +141,14 @@ export default function DnsPage({ onLogout }: { onLogout: () => void }) {
             <section className="vital" aria-label="DNS server state">
               <div className="vital-h"><span className="vital-t"><Icon name="globe" />Server</span></div>
               <div className="vital-v">
-                <span className={dns.stats.listening ? 'badge success' : dns.enabled ? 'badge failed' : 'badge'}>
-                  {dns.stats.listening ? 'running' : dns.enabled ? 'not running' : 'off'}
-                </span>
+                <span className={dns.stats.listening ? 'badge success' : 'badge failed'}>{dns.stats.listening ? 'running' : 'restarting'}</span>
               </div>
               <div className="vital-s">{dns.server_ip}:53, VPN clients only</div>
             </section>
             <section className="vital" aria-label="Queries">
               <div className="vital-h"><span className="vital-t"><Icon name="activity" />Queries</span></div>
               <div className="vital-v">{dns.stats.total.toLocaleString()}</div>
-              <div className="vital-s">since the last start · {dns.stats.failed} failed</div>
+              <div className="vital-s">since the last start · {dns.stats.failed.toLocaleString()} failed</div>
             </section>
             <section className="vital" aria-label="Blocked queries">
               <div className="vital-h"><span className="vital-t"><Icon name="ban" />Blocked</span></div>
@@ -140,59 +157,9 @@ export default function DnsPage({ onLogout }: { onLogout: () => void }) {
             </section>
           </div>
 
-          {dns.enabled && dns.stats.error && (
-            <div className="msg msg-warn"><Icon name="alert" /><div className="msg-body">Cannot listen yet, retrying: {dns.stats.error}</div></div>
+          {dns.stats.error && (
+            <div className="msg msg-warn"><Icon name="alert" /><div className="msg-body">The server is not listening yet and retries automatically: {dns.stats.error}</div></div>
           )}
-
-          <div className="cols cols-2">
-            <section className="panel">
-              <header className="panel-h"><h2><Icon name="sliders" />Server settings</h2></header>
-              <div className="panel-b">
-                <label className="check">
-                  <input type="checkbox" checked={dns.enabled} disabled={busy} onChange={e => run(() => api.updateDns({ enabled: e.target.checked }))} />
-                  <span>Enable the DNS server<span className="hint">Answers on {dns.server_ip} for clients connected to the VPN. Devices set up with this DNS stop resolving names if you turn it off.</span></span>
-                </label>
-                <label className="check">
-                  <input type="checkbox" checked={dns.log_queries} disabled={busy} onChange={e => run(() => api.updateDns({ log_queries: e.target.checked }))} />
-                  <span>Show recent queries<span className="hint">The last 200, kept in memory only and never written to disk.</span></span>
-                </label>
-                <form onSubmit={saveUpstreams} className="mt">
-                  <label className="field">
-                    <span>Upstream servers</span>
-                    <input type="text" value={upstreams ?? dns.upstreams} onChange={e => setUpstreams(e.target.value)} />
-                    <span className="hint">Where allowed queries are sent. Up to four IP addresses, tried in order.</span>
-                  </label>
-                  <div className="form-actions">
-                    <button type="submit" className="btn" disabled={busy || upstreams === null}>Save upstreams</button>
-                  </div>
-                </form>
-              </div>
-            </section>
-
-            <section className="panel">
-              <header className="panel-h">
-                <h2><Icon name="users" />Clients</h2>
-                <div className="panel-tools"><span className={dns.used_by_new ? 'badge success' : 'badge'}>{dns.used_by_new ? 'using this server' : 'not using it'}</span></div>
-              </header>
-              <div className="panel-b">
-                <dl className="props">
-                  <dt>Client DNS</dt><dd className="mono">{dns.client_dns || 'none'}</dd>
-                  <dt>This server</dt><dd className="mono">{dns.server_ip}</dd>
-                </dl>
-                {!dns.routed && (
-                  <div className="msg msg-warn compact"><Icon name="alert" /><div className="msg-body">AllowedIPs in Settings does not include {dns.server_ip}, so clients cannot reach this server.</div></div>
-                )}
-                <p className="hint">Rules apply to clients whose configuration uses this address as DNS. After changing it, download the configuration or scan the QR code again on each device.</p>
-                {!dns.used_by_new && (
-                  <div className="form-actions">
-                    <button type="button" className="btn btn-primary" disabled={busy || !dns.routed} onClick={() => run(() => api.useDnsForClients())}>
-                      <Icon name="check" />Use as client DNS
-                    </button>
-                  </div>
-                )}
-              </div>
-            </section>
-          </div>
 
           <section className="panel">
             <header className="panel-h">
@@ -202,43 +169,52 @@ export default function DnsPage({ onLogout }: { onLogout: () => void }) {
               </div>
             </header>
             <div className="panel-b">
-              <form className="row" onSubmit={addRule}>
-                <label className="field"><span>Domain</span>
-                  <input type="text" value={domain} onChange={e => setDomain(e.target.value)} placeholder="ads.example.com" required />
-                </label>
-                <label className="field w-sm"><span>Action</span>
-                  <select value={action} onChange={e => setAction(e.target.value as DnsAction)}>
-                    <option value="block">Block</option>
-                    <option value="allow">Allow</option>
-                    <option value="forward">Forward to DNS</option>
+              <form id="dns-rule-form" className="dns-add" onSubmit={saveRule}>
+                <label className="field"><span>Type</span>
+                  <select value={action} onChange={e => { setAction(e.target.value as DnsAction); setTarget('') }}>
+                    {ORDER.map(a => <option key={a} value={a}>{TYPES[a].label}</option>)}
                   </select>
                 </label>
-                {action === 'forward' && (
-                  <label className="field w-sm"><span>DNS server</span>
-                    <input type="text" value={upstream} onChange={e => setUpstream(e.target.value)} placeholder="10.0.0.2" required />
-                  </label>
-                )}
-                <button type="submit" className="btn" disabled={busy}><Icon name="plus" />Add rule</button>
+                <label className="field"><span>Domain</span>
+                  <input type="text" value={domain} onChange={e => setDomain(e.target.value)} placeholder="aaa.com" readOnly={editing !== null} spellCheck={false} autoCapitalize="off" required />
+                </label>
+                <label className="field"><span>{TYPES[action].value ?? 'Value'}</span>
+                  <input type="text" value={target} onChange={e => setTarget(e.target.value)} placeholder={TYPES[action].placeholder} disabled={!TYPES[action].value} spellCheck={false} autoCapitalize="off" required={!!TYPES[action].value} />
+                </label>
+                <div className="dns-add-end">
+                  <button type="submit" className="btn btn-primary" disabled={busy}>
+                    <Icon name={editing ? 'check' : 'plus'} />{editing ? 'Save' : 'Add rule'}
+                  </button>
+                  {editing && <button type="button" className="btn" onClick={resetForm}>Cancel</button>}
+                </div>
               </form>
-              <p className="hint">A rule covers the domain and its subdomains; the most specific one wins. Adding a domain again replaces its rule.</p>
-              <label className="field mt"><span>Search</span>
-                <input type="search" value={search} onChange={e => setSearch(e.target.value)} placeholder="Filter by domain" />
-              </label>
+              <p className="hint">{TYPES[action].help} Rules include subdomains; the most specific one wins.</p>
+              <div className="dns-bar mt">
+                <div className="bk-filter" role="group" aria-label="Filter by type">
+                  {(['', ...ORDER] as const).map(a => (
+                    <button key={a} type="button" className={tab === a ? 'chip is-on' : 'chip'} aria-pressed={tab === a} onClick={() => setTab(a)}>
+                      {a ? TYPES[a].label : 'All'} {(a ? dns.counts[a] ?? 0 : dns.rules_total).toLocaleString()}
+                    </button>
+                  ))}
+                </div>
+                <input type="search" value={search} onChange={e => setSearch(e.target.value)} placeholder="Search domain" aria-label="Search domain" />
+              </div>
             </div>
             {dns.rules.length === 0 ? (
-              <div className="empty-state">{search ? 'No matching rules.' : 'No rules yet. Every query is forwarded.'}</div>
+              <div className="empty-state">{search || tab ? 'No matching rules.' : 'No rules yet. Every query is forwarded.'}</div>
             ) : (
               <div className="tbl-wrap">
                 <table className="tbl tbl-compact">
-                  <thead><tr><th>Domain</th><th>Action</th><th>DNS server</th><th /></tr></thead>
+                  <thead><tr><th>Domain</th><th>Type</th><th>Value</th><th /></tr></thead>
                   <tbody>
                     {dns.rules.map(r => (
-                      <tr key={r.id}>
+                      <tr key={r.id} className={editing === r.domain ? 'is-editing' : undefined}>
                         <td className="mono">{r.domain}</td>
-                        <td><span className={BADGE[r.action]}>{r.action}</span></td>
-                        <td className="mono">{r.upstream || '—'}</td>
+                        <td><span className={TYPES[r.action].badge}>{TYPES[r.action].label}</span></td>
+                        <td className="mono">{r.target?.replace(/:53$/, '') || '—'}</td>
                         <td className="actions-cell">
-                          <button type="button" className="btn btn-ghost btn-icon btn-sm btn-danger" aria-label={`Delete rule for ${r.domain}`} disabled={busy} onClick={() => run(() => api.deleteDnsRule(r.id))}><Icon name="trash" /></button>
+                          <button type="button" className="btn btn-ghost btn-icon btn-sm" aria-label={`Edit rule for ${r.domain}`} onClick={() => edit(r)}><Icon name="edit" /></button>
+                          <button type="button" className="btn btn-ghost btn-icon btn-sm btn-danger" aria-label={`Delete rule for ${r.domain}`} disabled={busy} onClick={async () => { if (await run(() => api.deleteDnsRule(r.id)) && editing === r.domain) resetForm() }}><Icon name="trash" /></button>
                         </td>
                       </tr>
                     ))}
@@ -249,11 +225,33 @@ export default function DnsPage({ onLogout }: { onLogout: () => void }) {
             {dns.rules_total > 0 && (
               <div className="panel-f">
                 <span className="hint">Showing {dns.rules.length} of {dns.rules_matched.toLocaleString()} rules.</span>
-                <div className="form-actions">
-                  <button type="button" className="btn btn-sm btn-danger" onClick={() => setClearing(true)}>Remove all blocked domains</button>
-                </div>
+                {tab && !!dns.counts[tab] && (
+                  <div className="form-actions">
+                    <button type="button" className="btn btn-sm btn-danger" onClick={() => setClearing(true)}>Remove all {TYPES[tab].label.toLowerCase()} rules</button>
+                  </div>
+                )}
               </div>
             )}
+          </section>
+
+          <section className="panel">
+            <header className="panel-h"><h2><Icon name="sliders" />Resolver</h2></header>
+            <div className="panel-b">
+              <form onSubmit={saveUpstreams}>
+                <div className="row">
+                  <label className="field"><span>Upstream servers</span>
+                    <input type="text" value={upstreams ?? dns.upstreams} onChange={e => setUpstreams(e.target.value)} />
+                  </label>
+                  <button type="submit" className="btn" disabled={busy || upstreams === null}>Save</button>
+                </div>
+                <p className="hint">Everything without a rule is sent here. Up to four IP addresses, tried in order.</p>
+              </form>
+              <label className="check mt">
+                <input type="checkbox" checked={dns.log_queries} disabled={busy} onChange={e => run(() => api.updateDns({ log_queries: e.target.checked }))} />
+                <span>Show recent queries<span className="hint">The last 200, kept in memory only and never written to disk.</span></span>
+              </label>
+              <p className="hint">Every client config uses {dns.server_ip} as DNS. Devices set up earlier switch over once you download their config or scan the QR code again.</p>
+            </div>
           </section>
 
           {dns.log_queries && (
@@ -272,7 +270,7 @@ export default function DnsPage({ onLogout }: { onLogout: () => void }) {
                           <td className="mono">{q.client}</td>
                           <td className="mono">{q.name}</td>
                           <td>{q.type}</td>
-                          <td><span className={BADGE[q.result]}>{q.result}</span></td>
+                          <td><span className={RESULT[q.result]}>{q.result}</span></td>
                         </tr>
                       ))}
                     </tbody>
@@ -311,20 +309,20 @@ export default function DnsPage({ onLogout }: { onLogout: () => void }) {
         </Modal>
       )}
 
-      {clearing && (
+      {clearing && tab && (
         <Modal
-          title="Remove blocked domains"
+          title={`Remove ${TYPES[tab].label.toLowerCase()} rules`}
           icon="trash"
           danger
           onClose={() => setClearing(false)}
           footer={
             <>
               <button type="button" className="btn" onClick={() => setClearing(false)}>Cancel</button>
-              <button type="button" className="btn btn-danger-solid" disabled={busy} onClick={async () => { await run(() => api.deleteDnsRules('block')); setClearing(false) }}>Remove</button>
+              <button type="button" className="btn btn-danger-solid" disabled={busy} onClick={async () => { await run(() => api.deleteDnsRules(tab)); setClearing(false); resetForm() }}>Remove</button>
             </>
           }
         >
-          <p>Every block rule is deleted. Allow and forward rules stay.</p>
+          <p>All {dns?.counts[tab]?.toLocaleString()} {TYPES[tab].label.toLowerCase()} rules are deleted. Other rules stay.</p>
         </Modal>
       )}
     </Layout>

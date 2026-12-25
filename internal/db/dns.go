@@ -7,15 +7,36 @@ func (d *Database) DNSRules() ([]dnsserver.Rule, error) {
 	return d.queryRules("SELECT id, domain, action, upstream FROM dns_rules ORDER BY domain")
 }
 
-// DNSRulePage returns up to limit rules whose domain contains search, and how
-// many match in total.
-func (d *Database) DNSRulePage(search string, limit int) ([]dnsserver.Rule, int, error) {
+// DNSRulePage returns up to limit rules of one action ("" for all) whose domain
+// contains search, and how many match in total.
+func (d *Database) DNSRulePage(search, action string, limit int) ([]dnsserver.Rule, int, error) {
+	const where = " WHERE (? = '' OR instr(domain, ?) > 0) AND (? = '' OR action = ?)"
 	var n int
-	if err := d.conn.QueryRow("SELECT COUNT(*) FROM dns_rules WHERE ? = '' OR instr(domain, ?) > 0", search, search).Scan(&n); err != nil {
+	if err := d.conn.QueryRow("SELECT COUNT(*) FROM dns_rules"+where, search, search, action, action).Scan(&n); err != nil {
 		return nil, 0, err
 	}
-	rules, err := d.queryRules("SELECT id, domain, action, upstream FROM dns_rules WHERE ? = '' OR instr(domain, ?) > 0 ORDER BY domain LIMIT ?", search, search, limit)
+	rules, err := d.queryRules("SELECT id, domain, action, upstream FROM dns_rules"+where+" ORDER BY domain LIMIT ?",
+		search, search, action, action, limit)
 	return rules, n, err
+}
+
+// DNSRuleCounts returns the number of rules per action.
+func (d *Database) DNSRuleCounts() (map[string]int, error) {
+	rows, err := d.conn.Query("SELECT action, COUNT(*) FROM dns_rules GROUP BY action")
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := map[string]int{}
+	for rows.Next() {
+		var a string
+		var n int
+		if err := rows.Scan(&a, &n); err != nil {
+			return nil, err
+		}
+		out[a] = n
+	}
+	return out, rows.Err()
 }
 
 func (d *Database) queryRules(query string, args ...any) ([]dnsserver.Rule, error) {
@@ -27,7 +48,7 @@ func (d *Database) queryRules(query string, args ...any) ([]dnsserver.Rule, erro
 	rules := []dnsserver.Rule{}
 	for rows.Next() {
 		var r dnsserver.Rule
-		if err := rows.Scan(&r.ID, &r.Domain, &r.Action, &r.Upstream); err != nil {
+		if err := rows.Scan(&r.ID, &r.Domain, &r.Action, &r.Target); err != nil {
 			return nil, err
 		}
 		rules = append(rules, r)
@@ -53,7 +74,7 @@ func (d *Database) DNSRuleCount() (int, error) {
 func (d *Database) SaveDNSRule(r dnsserver.Rule) error {
 	_, err := d.conn.Exec(`INSERT INTO dns_rules (domain, action, upstream) VALUES (?, ?, ?)
 		ON CONFLICT(domain) DO UPDATE SET action = excluded.action, upstream = excluded.upstream`,
-		r.Domain, r.Action, r.Upstream)
+		r.Domain, r.Action, r.Target)
 	return err
 }
 

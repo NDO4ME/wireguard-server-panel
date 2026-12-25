@@ -266,24 +266,20 @@ class ApiClient {
   }
 
   // DNS server
-  async getDns(q = ''): Promise<DnsState> {
-    return this.request<DnsState>(`/dns?q=${encodeURIComponent(q)}`);
+  async getDns(q = '', action: DnsAction | '' = ''): Promise<DnsState> {
+    return this.request<DnsState>(`/dns?q=${encodeURIComponent(q)}&action=${action}`);
   }
 
-  async updateDns(data: { enabled?: boolean; log_queries?: boolean; upstreams?: string }): Promise<void> {
+  async updateDns(data: { log_queries?: boolean; upstreams?: string }): Promise<void> {
     await this.request('/dns', { method: 'PUT', body: JSON.stringify(data) });
-  }
-
-  async useDnsForClients(): Promise<void> {
-    await this.request('/dns/use-for-clients', { method: 'POST' });
   }
 
   async getDnsQueries(): Promise<DnsQuery[]> {
     return this.request<DnsQuery[]>('/dns/queries');
   }
 
-  async saveDnsRule(domain: string, action: DnsAction, upstream = ''): Promise<void> {
-    await this.request('/dns/rules', { method: 'POST', body: JSON.stringify({ domain, action, upstream }) });
+  async saveDnsRule(domain: string, action: DnsAction, target = ''): Promise<void> {
+    await this.request('/dns/rules', { method: 'POST', body: JSON.stringify({ domain, action, target }) });
   }
 
   async importDnsRules(action: DnsAction, text: string): Promise<{ added: number; skipped: number; existing: number; over_limit: number }> {
@@ -540,7 +536,6 @@ interface LoginPageConfig {
 }
 
 interface UpdateSettingsRequest {
-  dns?: string;
   allowed_ips?: string;
   logging_enabled?: boolean;
   admin_password?: string;
@@ -561,27 +556,24 @@ interface ConnectionLog {
 export const api = new ApiClient();
 export type { AuditEntry, TailscalePrefs, SystemStatus, WireGuardUpdateStatus, LoginPageConfig, UpdateSettingsRequest, Peer, ApiError, Settings, ConnectionLog, TailscaleStatus, TailscalePeer, TailscaleRoute, TailscaleConnectResponse, TailscaleResponse, TailscaleUpdateStatus, TailscaleUpdateResult };
 
-export type DnsAction = 'block' | 'allow' | 'forward';
+export type DnsAction = 'block' | 'allow' | 'forward' | 'address';
 
 export interface DnsRule {
   id: number;
   domain: string;
   action: DnsAction;
-  upstream?: string;
+  target?: string;
 }
 
 export interface DnsState {
-  enabled: boolean;
   log_queries: boolean;
   upstreams: string;
   server_ip: string;
-  client_dns: string;
-  used_by_new: boolean;
-  routed: boolean;
   stats: { listening: boolean; address: string; error?: string; total: number; blocked: number; failed: number };
   rules: DnsRule[];
   rules_matched: number;
   rules_total: number;
+  counts: Partial<Record<DnsAction, number>>;
 }
 
 export interface DnsQuery {
@@ -589,5 +581,5 @@ export interface DnsQuery {
   client: string;
   name: string;
   type: string;
-  result: 'forwarded' | 'blocked' | 'failed';
+  result: 'forwarded' | 'answered' | 'blocked' | 'failed';
 }

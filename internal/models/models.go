@@ -113,7 +113,6 @@ type LoginPage struct {
 }
 
 type UpdateSettingsRequest struct {
-	DNS            *string `json:"dns,omitempty"`
 	AllowedIPs     *string `json:"allowed_ips,omitempty"`
 	LoggingEnabled *bool   `json:"logging_enabled,omitempty"`
 	AdminPassword  *string `json:"admin_password,omitempty"`

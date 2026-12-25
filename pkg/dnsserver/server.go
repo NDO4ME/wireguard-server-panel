@@ -29,11 +29,14 @@ const (
 	upstreamWait   = 2 * time.Second
 	tcpIdle        = 10 * time.Second
 	listenInterval = 5 * time.Second
+	restartDelay   = time.Second
+	maxSocketFails = 100 // consecutive errors after which the sockets are reopened
+	readBuffer     = 1 << 20
+	answerTTL      = 60 // seconds, for address rules
 )
 
 // Config is the runtime configuration; it can be replaced at any time.
 type Config struct {
-	Enabled   bool
 	Upstreams []string // "ip:port"
 	Rules     []Rule
 	LogQuery  bool
@@ -45,7 +48,7 @@ type Query struct {
 	Client string    `json:"client"`
 	Name   string    `json:"name"`
 	Type   string    `json:"type"`
-	Result string    `json:"result"` // forwarded, blocked, failed
+	Result string    `json:"result"` // forwarded, answered, blocked, failed
 }
 
 // Stats are counters since the panel started.
@@ -64,19 +67,18 @@ type Server struct {
 	subnet netip.Prefix
 
 	mu        sync.RWMutex
-	enabled   bool
 	logQuery  bool
 	upstreams []string
 	rules     map[string]Rule
 	listening bool
 	lastErr   string
+	udp       net.PacketConn // open socket, nil while not listening
 
 	logMu sync.Mutex
 	log   []Query
 
 	total, blocked, failed atomic.Uint64
 
-	kick     chan struct{}
 	inflight chan struct{}
 	tcpSlots chan struct{}
 
@@ -92,7 +94,6 @@ func New(listen string, subnet netip.Prefix) *Server {
 		addr:     listen,
 		subnet:   subnet,
 		rules:    map[string]Rule{},
-		kick:     make(chan struct{}, 1),
 		inflight: make(chan struct{}, maxInflight),
 		tcpSlots: make(chan struct{}, maxTCPConns),
 		udpUse:   map[string]int{},
@@ -108,16 +109,12 @@ func (s *Server) Apply(c Config) {
 		rules[r.Domain] = r
 	}
 	s.mu.Lock()
-	s.enabled, s.logQuery, s.upstreams, s.rules = c.Enabled, c.LogQuery, c.Upstreams, rules
+	s.logQuery, s.upstreams, s.rules = c.LogQuery, c.Upstreams, rules
 	s.mu.Unlock()
 	if !c.LogQuery {
 		s.logMu.Lock()
 		s.log = nil
 		s.logMu.Unlock()
-	}
-	select {
-	case s.kick <- struct{}{}:
-	default:
 	}
 }
 
@@ -146,76 +143,87 @@ func (s *Server) setState(listening bool, err string) {
 	s.mu.Unlock()
 }
 
-// Run opens and closes the listeners as the server is enabled or disabled, and
-// keeps retrying while the VPN interface is not up yet. It returns when ctx ends.
+// Run serves until ctx ends. It keeps retrying while the VPN interface is not
+// up yet, and reopens the sockets if serving ever stops on its own.
 func (s *Server) Run(ctx context.Context) {
-	var stop func()
-	defer func() {
-		if stop != nil {
-			stop()
-		}
-		s.setState(false, "")
-	}()
-	tick := time.NewTicker(listenInterval)
-	defer tick.Stop()
-	for {
-		s.mu.RLock()
-		enabled := s.enabled
-		s.mu.RUnlock()
-		switch {
-		case enabled && stop == nil:
-			f, err := s.listen()
-			if err != nil {
-				s.mu.RLock()
-				changed := s.lastErr != err.Error()
-				s.mu.RUnlock()
-				if changed {
-					log.Printf("dns: cannot listen on %s: %v (retrying)", s.addr, err)
-				}
-				s.setState(false, err.Error())
-			} else {
-				stop = f
-				s.setState(true, "")
-				log.Printf("dns: listening on %s", s.addr)
+	defer s.setState(false, "")
+	var last string
+	for ctx.Err() == nil {
+		stop, dead, err := s.listen()
+		if err != nil {
+			if err.Error() != last {
+				last = err.Error()
+				log.Printf("dns: cannot listen on %s: %v (retrying)", s.addr, err)
 			}
-		case !enabled:
-			if stop != nil {
-				stop()
-				stop = nil
-				log.Println("dns: stopped")
+			s.setState(false, last)
+			select {
+			case <-ctx.Done():
+			case <-time.After(listenInterval):
 			}
-			s.setState(false, "")
+			continue
 		}
+		last = ""
+		s.setState(true, "")
+		log.Printf("dns: listening on %s", s.addr)
 		select {
 		case <-ctx.Done():
-			return
-		case <-s.kick:
-		case <-tick.C:
+			stop()
+		case <-dead:
+			log.Printf("dns: socket failed, restarting")
+			s.setState(false, "restarting")
+			stop()
+			select {
+			case <-ctx.Done():
+			case <-time.After(restartDelay):
+			}
 		}
 	}
 }
 
-func (s *Server) listen() (stop func(), err error) {
+// listen opens both sockets. dead is signalled when one of them stops serving
+// although stop was not called.
+func (s *Server) listen() (stop func(), dead <-chan struct{}, err error) {
 	pc, err := net.ListenPacket("udp", s.addr)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	ln, err := net.Listen("tcp", s.addr)
 	if err != nil {
 		pc.Close()
-		return nil, err
+		return nil, nil, err
 	}
+	if u, ok := pc.(*net.UDPConn); ok {
+		_ = u.SetReadBuffer(readBuffer) // absorb bursts; best effort
+	}
+	s.mu.Lock()
+	s.udp = pc
+	s.mu.Unlock()
+
 	var wg sync.WaitGroup
 	ctx, cancel := context.WithCancel(context.Background())
+	failed := make(chan struct{}, 2)
+	serve := func(loop func()) {
+		defer wg.Done()
+		defer func() {
+			if ctx.Err() == nil {
+				failed <- struct{}{}
+			}
+		}()
+		defer guard()
+		loop()
+	}
 	wg.Add(2)
-	go func() { defer wg.Done(); s.serveUDP(ctx, pc) }()
-	go func() { defer wg.Done(); s.serveTCP(ctx, ln, &wg) }()
+	go serve(func() { s.serveUDP(ctx, pc) })
+	go serve(func() { s.serveTCP(ctx, ln, &wg) })
 	return func() {
 		cancel()
 		pc.Close()
 		ln.Close()
 		wg.Wait()
-	}, nil
+		s.mu.Lock()
+		s.udp = nil
+		s.mu.Unlock()
+	}, failed, nil
 }
 
 // allowed keeps this from becoming an open resolver.
@@ -256,49 +264,69 @@ func guard() {
 
 func (s *Server) serveUDP(ctx context.Context, pc net.PacketConn) {
 	buf := make([]byte, maxPacket)
+	fails := 0
 	for {
 		n, from, err := pc.ReadFrom(buf)
 		if err != nil {
-			if ctx.Err() != nil || errors.Is(err, net.ErrClosed) {
+			fails++
+			if ctx.Err() != nil || errors.Is(err, net.ErrClosed) || fails > maxSocketFails {
 				return
 			}
 			time.Sleep(50 * time.Millisecond)
 			continue
 		}
-		client, ok := s.allowed(from)
-		if !ok {
-			continue
-		}
-		if !s.acquire(s.udpUse, client, maxPerClient) {
-			continue // one client cannot take every slot
-		}
-		select {
-		case s.inflight <- struct{}{}:
-		default:
-			s.release(s.udpUse, client)
-			continue // overloaded: the client retries
-		}
-		q := append([]byte(nil), buf[:n]...)
-		go func() {
-			defer func() { <-s.inflight; s.release(s.udpUse, client) }()
-			defer guard()
-			if resp := s.handle(ctx, q, client, "udp"); resp != nil {
-				_, _ = pc.WriteTo(resp, from)
-			}
-		}()
+		fails = 0
+		s.serveDatagram(ctx, pc, from, buf[:n])
 	}
 }
 
+// serveDatagram answers rule hits at once, without using a forwarding slot, and
+// hands everything else to a goroutine.
+func (s *Server) serveDatagram(ctx context.Context, pc net.PacketConn, from net.Addr, msg []byte) {
+	defer guard()
+	client, ok := s.allowed(from)
+	if !ok {
+		return
+	}
+	resp, fwd := s.local(msg, client)
+	if fwd == nil {
+		if resp != nil {
+			_, _ = pc.WriteTo(resp, from)
+		}
+		return
+	}
+	if !s.acquire(s.udpUse, client, maxPerClient) {
+		return // one client cannot take every slot
+	}
+	select {
+	case s.inflight <- struct{}{}:
+	default:
+		s.release(s.udpUse, client)
+		return // overloaded: the client retries
+	}
+	fwd.msg = append([]byte(nil), msg...) // the read buffer is reused
+	go func() {
+		defer func() { <-s.inflight; s.release(s.udpUse, client) }()
+		defer guard()
+		if resp := s.forward(ctx, fwd, "udp"); resp != nil {
+			_, _ = pc.WriteTo(resp, from)
+		}
+	}()
+}
+
 func (s *Server) serveTCP(ctx context.Context, ln net.Listener, wg *sync.WaitGroup) {
+	fails := 0
 	for {
 		c, err := ln.Accept()
 		if err != nil {
-			if ctx.Err() != nil || errors.Is(err, net.ErrClosed) {
+			fails++
+			if ctx.Err() != nil || errors.Is(err, net.ErrClosed) || fails > maxSocketFails {
 				return
 			}
 			time.Sleep(50 * time.Millisecond)
 			continue
 		}
+		fails = 0
 		client, ok := s.allowed(c.RemoteAddr())
 		if !ok {
 			c.Close()
@@ -360,21 +388,42 @@ func writeTCP(w io.Writer, m []byte) error {
 
 // handle answers one query; nil means "send nothing".
 func (s *Server) handle(ctx context.Context, msg []byte, client, network string) []byte {
+	resp, fwd := s.local(msg, client)
+	if fwd == nil {
+		return resp
+	}
+	fwd.msg = msg
+	return s.forward(ctx, fwd, network)
+}
+
+// pending is a query that has to go to an upstream.
+type pending struct {
+	msg       []byte
+	h         dnsmessage.Header
+	q         dnsmessage.Question
+	name      string
+	client    string
+	upstreams []string
+}
+
+// local answers what needs no upstream. Otherwise it returns the query to
+// forward; the caller sets its msg.
+func (s *Server) local(msg []byte, client string) ([]byte, *pending) {
 	var p dnsmessage.Parser
 	h, err := p.Start(msg)
 	if err != nil || h.Response {
-		return nil
+		return nil, nil
 	}
 	if h.OpCode != 0 {
-		return reply(h, nil, dnsmessage.RCodeNotImplemented)
+		return reply(h, nil, dnsmessage.RCodeNotImplemented), nil
 	}
 	qs, err := p.AllQuestions()
 	if err != nil || len(qs) != 1 {
-		return reply(h, nil, dnsmessage.RCodeFormatError)
+		return reply(h, nil, dnsmessage.RCodeFormatError), nil
 	}
 	q := qs[0]
 	if q.Type == dnsmessage.TypeAXFR || q.Type == 251 /* IXFR */ {
-		return reply(h, &q, dnsmessage.RCodeRefused)
+		return reply(h, &q, dnsmessage.RCodeRefused), nil
 	}
 	name := strings.ToLower(strings.TrimSuffix(q.Name.String(), "."))
 
@@ -384,41 +433,80 @@ func (s *Server) handle(ctx context.Context, msg []byte, client, network string)
 	s.mu.RUnlock()
 
 	s.total.Add(1)
-	if found && rule.Action == ActionBlock {
-		s.blocked.Add(1)
-		s.record(client, name, q.Type, "blocked")
-		return reply(h, &q, dnsmessage.RCodeNameError)
+	if found {
+		switch rule.Action {
+		case ActionBlock:
+			s.blocked.Add(1)
+			s.record(client, name, q.Type, "blocked")
+			return reply(h, &q, dnsmessage.RCodeNameError), nil
+		case ActionAddress:
+			s.record(client, name, q.Type, "answered")
+			return addressReply(h, q, rule.Target), nil
+		case ActionForward:
+			upstreams = []string{rule.Target}
+		}
 	}
-	if found && rule.Action == ActionForward {
-		upstreams = []string{rule.Upstream}
-	}
+	return nil, &pending{h: h, q: q, name: name, client: client, upstreams: upstreams}
+}
+
+// forward asks the upstreams in turn within the query's time budget.
+func (s *Server) forward(ctx context.Context, f *pending, network string) []byte {
 	qctx, cancel := context.WithTimeout(ctx, queryBudget)
 	defer cancel()
 	var refusal []byte // an upstream's SERVFAIL/REFUSED, if nothing better turns up
-	for _, up := range s.order(upstreams) {
+	for _, up := range s.order(f.upstreams) {
 		if qctx.Err() != nil {
 			break
 		}
-		resp, err := exchange(qctx, network, up, msg, q)
+		resp, err := exchange(qctx, network, up, f.msg, f.q)
 		if err != nil {
 			s.markDown(up)
 			continue
 		}
 		s.markUp(up)
-		binary.BigEndian.PutUint16(resp, h.ID)
+		binary.BigEndian.PutUint16(resp, f.h.ID)
 		if code := dnsmessage.RCode(resp[3] & 0x0f); code == dnsmessage.RCodeServerFailure || code == dnsmessage.RCodeRefused {
 			refusal = resp
 			continue
 		}
-		s.record(client, name, q.Type, "forwarded")
+		s.record(f.client, f.name, f.q.Type, "forwarded")
 		return resp
 	}
 	s.failed.Add(1)
-	s.record(client, name, q.Type, "failed")
+	s.record(f.client, f.name, f.q.Type, "failed")
 	if refusal != nil {
 		return refusal
 	}
-	return reply(h, &q, dnsmessage.RCodeServerFailure)
+	return reply(f.h, &f.q, dnsmessage.RCodeServerFailure)
+}
+
+// addressReply answers an address rule: A or AAAA records of the matching
+// family, and an empty answer for every other type so that the name never
+// resolves elsewhere.
+func addressReply(h dnsmessage.Header, q dnsmessage.Question, target string) []byte {
+	m := dnsmessage.Message{
+		Header: dnsmessage.Header{ID: h.ID, Response: true, Authoritative: true,
+			RecursionDesired: h.RecursionDesired, RecursionAvailable: true},
+		Questions: []dnsmessage.Question{q},
+	}
+	rh := dnsmessage.ResourceHeader{Name: q.Name, Class: dnsmessage.ClassINET, TTL: answerTTL}
+	for _, part := range strings.Split(target, ",") {
+		a, err := netip.ParseAddr(strings.TrimSpace(part))
+		if err != nil || q.Class != dnsmessage.ClassINET {
+			continue
+		}
+		switch {
+		case a.Is4() && (q.Type == dnsmessage.TypeA || q.Type == dnsmessage.TypeALL):
+			m.Answers = append(m.Answers, dnsmessage.Resource{Header: rh, Body: &dnsmessage.AResource{A: a.As4()}})
+		case a.Is6() && (q.Type == dnsmessage.TypeAAAA || q.Type == dnsmessage.TypeALL):
+			m.Answers = append(m.Answers, dnsmessage.Resource{Header: rh, Body: &dnsmessage.AAAAResource{AAAA: a.As16()}})
+		}
+	}
+	b, err := m.Pack()
+	if err != nil {
+		return nil
+	}
+	return b
 }
 
 // order puts recently failed upstreams last, so a dead one does not delay every query.

@@ -93,7 +93,7 @@ All settings are environment variables.
 | `ADMIN_PASSWORD`        | random         | Initial admin password (a weak default is refused) |
 | `WG_HOST`               | auto-detected  | Public IP or hostname used in client configs |
 | `WG_NETWORK`            | `10.8.0.0/24`  | VPN subnet, a private `/24` such as `10.8.1.0/24` (up to 253 clients). Chosen on the first start only; see [Custom VPN subnet](#custom-vpn-subnet) |
-| `WG_DNS`                | `auto`         | DNS pushed to clients. `auto`: the panel's own DNS server (`10.8.0.1`) on a new installation, `1.1.1.1` on an upgraded one |
+| `WG_DNS`                | `auto`         | Optional initial upstream servers of the built-in DNS server (IP addresses). Clients always use the built-in server; `auto` means `1.1.1.1, 9.9.9.9` |
 | `WG_PORT`               | `51820`        | WireGuard listen port inside the container |
 | `WG_PUBLIC_PORT`        | `1881`         | UDP port clients connect to (host side of `-p`) |
 | `PANEL_PORT`            | `1881`         | Panel HTTP port |
@@ -305,7 +305,7 @@ docker exec wireguardpanel tailscale version             # installed Tailscale v
 
 ### Roll back
 
-> Images from before the built-in DNS server do not answer on the VPN address. Before rolling back that far, set the client DNS to a public resolver in **Settings**, re-import the client configurations that use `10.8.0.1`, and set `WG_DNS=1.1.1.1` (older images do not understand `auto`).
+> Images from before the built-in DNS server do not answer on the VPN address. Before rolling back that far, re-issue client configurations afterwards (they point at `10.8.0.1`) and set `WG_DNS=1.1.1.1`, because older images do not understand `auto`.
 
 Pin the previous release instead of `latest`, for example `image: ghcr.io/ndo4me/wireguard-server-panel:1.2.0` (or `:sha-<short>`) in `docker-compose.yml`, then run `docker compose up -d`. Available tags are listed under *Packages* on GitHub.
 
@@ -394,15 +394,20 @@ docker start wireguardpanel   # new admin is created from ADMIN_PASSWORD
 
 ## DNS server
 
-The panel includes a small forwarding DNS server for VPN clients (**DNS** page).
+Every VPN client resolves names through the panel's small built-in DNS server (**DNS** page). It is always on.
 
 - It listens on the server's VPN address only (first address of the subnet, `10.8.0.1` by default), UDP and TCP port 53, and answers only clients from the VPN subnet. It is never published on the host.
-- New installations enable it and hand it to clients as their DNS (`WG_DNS=auto`). Upgraded installations keep their DNS; press **Use as client DNS** to switch, then download each client configuration (or scan the QR code) again.
-- Rules apply to a domain and its subdomains, the most specific one wins: **block** (answers `NXDOMAIN`), **allow** (exception to a broader block) or **forward** (send that domain to a specific DNS server, for example an internal one).
+- Every client configuration gets `DNS = 10.8.0.1`. If `AllowedIPs` does not cover that address, it is added as a `/32`. Clients set up before keep their old DNS until you hand them the configuration or QR code again.
+- After an upgrade, the client DNS you had configured becomes the server's upstream list, until you save another one.
+- Rules apply to a domain and its subdomains, the most specific one wins:
+  - **Block** answers `NXDOMAIN`.
+  - **A record** answers with your own addresses (IPv6 addresses become `AAAA`); other record types get an empty answer.
+  - **Forward** sends that domain to another DNS server, for example an internal one.
+  - **Allow** is an exception to a rule of a parent domain.
 - **Import list** takes plain domains, hosts files or adblock `||domain^` lines (up to 2 MB per import, 50 000 rules in total).
-- Allowed queries go to the upstream servers (default `1.1.1.1, 9.9.9.9`) as plain DNS. There is no cache and no DNSSEC validation of its own.
+- Everything else goes to the upstream servers (default `1.1.1.1, 9.9.9.9`) as plain DNS. There is no cache and no DNSSEC validation of its own.
+- If the address is not available yet or a socket fails, the server reopens it on its own. Per-client and total limits keep one busy client from stalling the others.
 - The optional query view keeps the last 200 queries in memory; nothing is written to disk.
-- `AllowedIPs` must include the server address, otherwise clients cannot reach it.
 - Apps that use their own encrypted DNS (DoH) bypass these rules.
 
 ## Security notes

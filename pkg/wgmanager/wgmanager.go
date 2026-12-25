@@ -5,6 +5,7 @@ import (
 	"crypto/rand"
 	"encoding/base64"
 	"fmt"
+	"net/netip"
 	"os/exec"
 	"regexp"
 	"strconv"
@@ -297,6 +298,29 @@ type ClientConfig struct {
 	AllowedIPs      string
 }
 
+// withDNSRoute adds the DNS server's address to AllowedIPs when they do not
+// cover it, so that split-tunnel clients can still reach it.
+func withDNSRoute(allowed, dns string) string {
+	ip, err := netip.ParseAddr(strings.TrimSpace(dns))
+	if err != nil {
+		return allowed
+	}
+	for _, part := range strings.Split(allowed, ",") {
+		part = strings.TrimSpace(part)
+		if p, err := netip.ParsePrefix(part); err == nil && p.Contains(ip) {
+			return allowed
+		}
+		if a, err := netip.ParseAddr(part); err == nil && a == ip {
+			return allowed
+		}
+	}
+	route := netip.PrefixFrom(ip, ip.BitLen()).String()
+	if strings.TrimSpace(allowed) == "" {
+		return route
+	}
+	return allowed + ", " + route
+}
+
 // GenerateClientConfig creates a WireGuard client configuration file content
 func (wg *WGManager) GenerateClientConfig(peer *models.Peer) (string, error) {
 	config := ClientConfig{
@@ -305,7 +329,7 @@ func (wg *WGManager) GenerateClientConfig(peer *models.Peer) (string, error) {
 		DNS:             strings.TrimSpace(wg.config.DNS),
 		ServerPublicKey: wg.config.ServerPublicKey,
 		ServerEndpoint:  ClientEndpoint(wg.config.ServerEndpoint, wg.config.EndpointHost),
-		AllowedIPs:      wg.config.AllowedIPs,
+		AllowedIPs:      withDNSRoute(wg.config.AllowedIPs, wg.config.DNS),
 	}
 
 	buf := getBuffer()

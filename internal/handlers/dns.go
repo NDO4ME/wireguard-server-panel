@@ -21,16 +21,46 @@ const (
 	dnsRulePage      = 200
 )
 
+const badAction = "Action must be block, allow, forward or address"
+
+func validAction(a string) bool {
+	switch a {
+	case dnsserver.ActionBlock, dnsserver.ActionAllow, dnsserver.ActionForward, dnsserver.ActionAddress:
+		return true
+	}
+	return false
+}
+
 // DNSHandler manages the built-in DNS server.
 type DNSHandler struct {
 	config   *config.Config
 	server   *dnsserver.Server
 	serverIP string
+	fallback string     // upstreams used until some are saved
 	mu       sync.Mutex // one change + reload at a time
 }
 
-func NewDNSHandler(cfg *config.Config, s *dnsserver.Server, serverIP string) *DNSHandler {
-	return &DNSHandler{config: cfg, server: s, serverIP: serverIP}
+// NewDNSHandler creates the handler. previousDNS is the client DNS configured
+// before the panel served DNS itself; it stays in use as the upstream list.
+func NewDNSHandler(cfg *config.Config, s *dnsserver.Server, serverIP, previousDNS string) *DNSHandler {
+	h := &DNSHandler{config: cfg, server: s, serverIP: serverIP}
+	h.fallback = h.upstreamsFrom(previousDNS)
+	return h
+}
+
+// upstreamsFrom keeps the usable addresses of an old client DNS list.
+func (h *DNSHandler) upstreamsFrom(dns string) string {
+	var out []string
+	for _, p := range strings.Split(dns, ",") {
+		p = strings.TrimSpace(p)
+		if u, err := dnsserver.ParseUpstream(p); err == nil && h.notSelf(u) == nil && len(out) < 4 {
+			out = append(out, p)
+		}
+	}
+	if len(out) == 0 {
+		return defaultUpstreams
+	}
+	return strings.Join(out, ", ")
 }
 
 func dnsSetting(key, fallback string) string {
@@ -46,13 +76,12 @@ func (h *DNSHandler) Reload() error {
 	if err != nil {
 		return err
 	}
-	ups, err := h.parseUpstreams(dnsSetting("dns_upstreams", defaultUpstreams))
+	ups, err := h.parseUpstreams(dnsSetting("dns_upstreams", h.fallback))
 	if err != nil {
 		log.Printf("dns: stored upstreams are invalid (%v); using defaults", err)
 		ups, _ = dnsserver.ParseUpstreams(defaultUpstreams)
 	}
 	h.server.Apply(dnsserver.Config{
-		Enabled:   dnsSetting("dns_enabled", "false") == "true",
 		LogQuery:  dnsSetting("dns_log_queries", "false") == "true",
 		Upstreams: ups,
 		Rules:     rules,
@@ -87,32 +116,6 @@ func (h *DNSHandler) notSelf(upstream string) error {
 	return nil
 }
 
-func (h *DNSHandler) clientsUseServer() bool {
-	for _, p := range strings.Split(h.config.WireGuard.DNS, ",") {
-		if strings.TrimSpace(p) == h.serverIP {
-			return true
-		}
-	}
-	return false
-}
-
-// routed reports whether clients send traffic for the server IP into the tunnel.
-func (h *DNSHandler) routed() bool {
-	ip, err := netip.ParseAddr(h.serverIP)
-	if err != nil {
-		return false
-	}
-	for _, p := range strings.Split(h.config.WireGuard.AllowedIPs, ",") {
-		if pre, err := netip.ParsePrefix(strings.TrimSpace(p)); err == nil && pre.Contains(ip) {
-			return true
-		}
-		if a, err := netip.ParseAddr(strings.TrimSpace(p)); err == nil && a == ip {
-			return true
-		}
-	}
-	return false
-}
-
 func dnsFail(c *gin.Context, status int, msg string) {
 	c.JSON(status, models.ErrorResponse{Error: msg})
 }
@@ -135,38 +138,44 @@ func (h *DNSHandler) changed(c *gin.Context, extra gin.H) {
 	c.JSON(http.StatusOK, extra)
 }
 
-// Get returns settings, counters and a page of rules (?q= filters by domain).
+// Get returns settings, counters and a page of rules (?q= filters by domain,
+// ?action= by rule type).
 func (h *DNSHandler) Get(c *gin.Context) {
 	q := strings.ToLower(strings.TrimSpace(c.Query("q")))
-	page, matched, err := db.DB.DNSRulePage(q, dnsRulePage)
+	action := c.Query("action")
+	if action != "" && !validAction(action) {
+		dnsFail(c, http.StatusBadRequest, badAction)
+		return
+	}
+	page, matched, err := db.DB.DNSRulePage(q, action, dnsRulePage)
 	if err != nil {
 		h.internal(c, "load DNS rules", err)
 		return
 	}
-	total, err := db.DB.DNSRuleCount()
+	counts, err := db.DB.DNSRuleCounts()
 	if err != nil {
 		h.internal(c, "load DNS rules", err)
 		return
+	}
+	total := 0
+	for _, n := range counts {
+		total += n
 	}
 	c.JSON(http.StatusOK, gin.H{
-		"enabled":       dnsSetting("dns_enabled", "false") == "true",
 		"log_queries":   dnsSetting("dns_log_queries", "false") == "true",
-		"upstreams":     dnsSetting("dns_upstreams", defaultUpstreams),
+		"upstreams":     dnsSetting("dns_upstreams", h.fallback),
 		"server_ip":     h.serverIP,
-		"client_dns":    h.config.WireGuard.DNS,
-		"used_by_new":   h.clientsUseServer(),
-		"routed":        h.routed(),
 		"stats":         h.server.Stats(),
 		"rules":         page,
 		"rules_matched": matched,
 		"rules_total":   total,
+		"counts":        counts,
 	})
 }
 
-// Update changes the on/off switches and the upstream servers.
+// Update changes the query log switch and the upstream servers.
 func (h *DNSHandler) Update(c *gin.Context) {
 	var req struct {
-		Enabled    *bool   `json:"enabled"`
 		LogQueries *bool   `json:"log_queries"`
 		Upstreams  *string `json:"upstreams"`
 	}
@@ -185,13 +194,6 @@ func (h *DNSHandler) Update(c *gin.Context) {
 		}
 		values["dns_upstreams"] = strings.TrimSpace(*req.Upstreams)
 	}
-	if req.Enabled != nil {
-		if !*req.Enabled && h.clientsUseServer() {
-			dnsFail(c, http.StatusConflict, "Clients use this server for DNS. Change the client DNS in Settings first.")
-			return
-		}
-		values["dns_enabled"] = strconv.FormatBool(*req.Enabled)
-	}
 	if req.LogQueries != nil {
 		values["dns_log_queries"] = strconv.FormatBool(*req.LogQueries)
 	}
@@ -201,24 +203,6 @@ func (h *DNSHandler) Update(c *gin.Context) {
 			return
 		}
 	}
-	h.changed(c, nil)
-}
-
-// UseForClients turns the server on and makes it the DNS of new client configs.
-func (h *DNSHandler) UseForClients(c *gin.Context) {
-	h.mu.Lock()
-	defer h.mu.Unlock()
-	if !h.routed() {
-		dnsFail(c, http.StatusConflict, "AllowedIPs does not include "+h.serverIP+", so clients could not reach the DNS server.")
-		return
-	}
-	for k, v := range map[string]string{"dns_enabled": "true", "dns": h.serverIP} {
-		if err := db.DB.SetSetting(k, v); err != nil {
-			h.internal(c, "save DNS settings", err)
-			return
-		}
-	}
-	h.config.WireGuard.DNS = h.serverIP
 	h.changed(c, nil)
 }
 
@@ -241,18 +225,20 @@ func (h *DNSHandler) SaveRule(c *gin.Context) {
 		return
 	}
 	rule := dnsserver.Rule{Domain: domain, Action: req.Action}
+	if !validAction(req.Action) {
+		dnsFail(c, http.StatusBadRequest, badAction)
+		return
+	}
 	switch req.Action {
-	case dnsserver.ActionBlock, dnsserver.ActionAllow:
 	case dnsserver.ActionForward:
-		if rule.Upstream, err = dnsserver.ParseUpstream(req.Upstream); err == nil {
-			err = h.notSelf(rule.Upstream)
+		if rule.Target, err = dnsserver.ParseUpstream(req.Target); err == nil {
+			err = h.notSelf(rule.Target)
 		}
-		if err != nil {
-			dnsFail(c, http.StatusBadRequest, err.Error())
-			return
-		}
-	default:
-		dnsFail(c, http.StatusBadRequest, "Action must be block, allow or forward")
+	case dnsserver.ActionAddress:
+		rule.Target, err = dnsserver.ParseAddresses(req.Target)
+	}
+	if err != nil {
+		dnsFail(c, http.StatusBadRequest, err.Error())
 		return
 	}
 	h.mu.Lock()
@@ -332,8 +318,8 @@ func (h *DNSHandler) DeleteRule(c *gin.Context) {
 // DeleteRules removes all rules of one action (?action=block).
 func (h *DNSHandler) DeleteRules(c *gin.Context) {
 	action := c.Query("action")
-	if action != dnsserver.ActionBlock && action != dnsserver.ActionAllow && action != dnsserver.ActionForward {
-		dnsFail(c, http.StatusBadRequest, "Action must be block, allow or forward")
+	if !validAction(action) {
+		dnsFail(c, http.StatusBadRequest, badAction)
 		return
 	}
 	h.mu.Lock()

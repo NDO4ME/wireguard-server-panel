@@ -3,7 +3,7 @@
 # ---------------------------------------------------------------------------
 # Build stage - Go backend (glibc, CGO for SQLite)
 # ---------------------------------------------------------------------------
-FROM golang:1.26-bookworm AS builder
+FROM golang:1.26.12-bookworm AS builder
 
 ARG APP_VERSION=dev
 

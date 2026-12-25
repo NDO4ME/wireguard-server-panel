@@ -305,6 +305,8 @@ docker exec wireguardpanel tailscale version             # installed Tailscale v
 
 ### Roll back
 
+> Images from before the built-in DNS server do not answer on the VPN address. Before rolling back that far, set the client DNS to a public resolver in **Settings**, re-import the client configurations that use `10.8.0.1`, and set `WG_DNS=1.1.1.1` (older images do not understand `auto`).
+
 Pin the previous release instead of `latest`, for example `image: ghcr.io/ndo4me/wireguard-server-panel:1.2.0` (or `:sha-<short>`) in `docker-compose.yml`, then run `docker compose up -d`. Available tags are listed under *Packages* on GitHub.
 
 ### Tailscale only

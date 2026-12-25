@@ -63,13 +63,16 @@ connect() { # client config file
     fail "client cannot reach 10.8.0.1 through the tunnel"
 }
 lookup() { docker exec wgc dig +time=3 +tries=2 "$@" @10.8.0.1; }
+# Output is captured before matching: with pipefail, "cmd | grep -q" can fail
+# although it matched.
+has() { grep -q -- "$1" <<<"$2"; }
 check_dns() { # label
     for proto in +notcp +tcp; do
-        lookup "$proto" blocked.smoke.test | grep -q 'status: NXDOMAIN' || fail "$1: blocked domain not blocked ($proto)"
+        has 'status: NXDOMAIN' "$(lookup "$proto" blocked.smoke.test)" || fail "$1: blocked domain not blocked ($proto)"
         [ "$(lookup "$proto" +short www.aaa.smoke.test)" = 192.0.2.10 ] || fail "$1: A record rule not answered ($proto)"
         ok=
         for _ in 1 2 3 4 5; do
-            lookup "$proto" example.com | grep -q 'status: NOERROR' && ok=1 && break
+            has 'status: NOERROR' "$(lookup "$proto" example.com || true)" && ok=1 && break
             sleep 2
         done
         [ -n "$ok" ] || fail "$1: forwarded query failed ($proto)"
@@ -87,7 +90,7 @@ if [ -n "$OLD" ]; then
     api GET "/peers/$IP/config" > "$TMP/old.conf"
     docker stop -t 40 wgp >/dev/null
     start_panel "$NEW"
-    api GET /peers | grep -q "\"$IP\"" || fail "client lost in the upgrade"
+    has "\"$IP\"" "$(api GET /peers)" || fail "client lost in the upgrade"
 else
     start_panel "$NEW"
     IP=$(api POST /peers '{"name":"smoke"}' | jq -r .assigned_ip)
@@ -105,6 +108,15 @@ fi
 connect "$TMP/new.conf"
 check_dns "tunnel"
 
+# Internet traffic is forwarded out of the tunnel (NAT)
+docker exec wgc ip route add 1.1.1.1/32 dev wg0
+ok=
+for _ in 1 2 3 4 5; do
+    docker exec wgc dig +tcp +time=3 +tries=1 example.com @1.1.1.1 >/dev/null 2>&1 && ok=1 && break
+    sleep 2
+done
+[ -n "$ok" ] || fail "no internet through the tunnel"
+
 # Never reachable outside the tunnel
 ETH=$(docker inspect -f '{{range .NetworkSettings.Networks}}{{.IPAddress}}{{end}}' wgp)
 if docker exec wgc dig +time=2 +tries=1 example.com "@$ETH" >/dev/null 2>&1; then
@@ -116,6 +128,7 @@ wait_panel
 connect "$TMP/new.conf"
 check_dns "after restart"
 
-docker logs wgp 2>&1 | grep -qiE '^panic:|recovered from panic' && fail "panic in the panel log"
-docker logs wgp 2>&1 | grep -q 'dns: listening on 10.8.0.1:53' || fail "no listening line in the log"
+LOGS=$(docker logs wgp 2>&1)
+if grep -qiE '^panic:|recovered from panic' <<<"$LOGS"; then fail "panic in the panel log"; fi
+has 'dns: listening on 10.8.0.1:53' "$LOGS" || fail "no listening line in the log"
 echo "::notice::smoke test passed: tunnel, DNS over UDP and TCP on 10.8.0.1:53, rules, forwarding, restart${OLD:+, upgrade from $OLD}"

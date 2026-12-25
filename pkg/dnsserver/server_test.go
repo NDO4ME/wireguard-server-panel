@@ -151,7 +151,7 @@ func TestOnlyVPNClientsAllowed(t *testing.T) {
 }
 
 func TestParsing(t *testing.T) {
-	d, skipped := ParseList("# c\n0.0.0.0 ads.example.com\n||track.io^\n*.Foo.BAR.\n127.0.0.1 localhost\nbad domain\n1.2.3.4\nads.example.com\n")
+	d, skipped, _ := ParseList("# c\n0.0.0.0 ads.example.com\n||track.io^\n*.Foo.BAR.\n127.0.0.1 localhost\nbad domain\n1.2.3.4\nads.example.com\n")
 	if len(d) != 3 || skipped != 3 {
 		t.Errorf("domains %v skipped %d", d, skipped)
 	}
@@ -167,5 +167,20 @@ func TestParsing(t *testing.T) {
 		if _, err := ParseUpstreams(bad); err == nil {
 			t.Errorf("upstream %q accepted", bad)
 		}
+	}
+}
+
+func TestDeadUpstreamIsSkippedAndTriedLast(t *testing.T) {
+	s := New("127.0.0.1:0", netip.MustParsePrefix("10.8.0.0/24"))
+	s.markDown("a")
+	if got := s.order([]string{"a", "b"}); got[0] != "b" || got[1] != "a" {
+		t.Errorf("order %v", got)
+	}
+	s.markUp("a")
+	if got := s.order([]string{"a", "b"}); got[0] != "a" {
+		t.Errorf("order %v", got)
+	}
+	if !s.acquire(s.udpUse, "c", 1) || s.acquire(s.udpUse, "c", 1) {
+		t.Error("per-client limit not enforced")
 	}
 }

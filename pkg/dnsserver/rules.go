@@ -88,7 +88,7 @@ func ParseUpstreams(s string) ([]string, error) {
 
 // ParseList reads domains from plain, hosts-file or adblock ("||domain^")
 // lines. Lines it cannot use are counted in skipped.
-func ParseList(text string) (domains []string, skipped int) {
+func ParseList(text string) (domains []string, skipped int, err error) {
 	seen := map[string]bool{}
 	sc := bufio.NewScanner(strings.NewReader(text))
 	sc.Buffer(make([]byte, 64*1024), 1<<20)
@@ -127,7 +127,10 @@ func ParseList(text string) (domains []string, skipped int) {
 			}
 		}
 	}
-	return domains, skipped
+	if err := sc.Err(); err != nil {
+		return nil, 0, errors.New("the list has a line that is too long")
+	}
+	return domains, skipped, nil
 }
 
 // match returns the most specific rule covering name (no trailing dot).

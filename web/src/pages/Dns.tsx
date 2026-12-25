@@ -1,4 +1,4 @@
-import { useState, useEffect, useCallback, type FormEvent } from 'react'
+import { useState, useEffect, useCallback, useRef, type FormEvent } from 'react'
 import { api } from '../api/client'
 import type { DnsAction, DnsQuery, DnsState } from '../api/client'
 import Layout from '../components/Layout'
@@ -31,18 +31,29 @@ export default function DnsPage({ onLogout }: { onLogout: () => void }) {
   const [listAction, setListAction] = useState<DnsAction>('block')
   const [clearing, setClearing] = useState(false)
 
+  const [filter, setFilter] = useState('') // search, after typing pauses
+  const seq = useRef(0)
+
+  useEffect(() => {
+    const t = window.setTimeout(() => setFilter(search), 300)
+    return () => window.clearTimeout(t)
+  }, [search])
+
   const load = useCallback(async () => {
+    const mine = ++seq.current
     try {
-      const state = await api.getDns(search)
+      const state = await api.getDns(filter)
+      const recent = state.log_queries ? await api.getDnsQueries() : []
+      if (mine !== seq.current) return // a newer request is on its way
       setDns(state)
-      setQueries(state.log_queries ? await api.getDnsQueries() : [])
+      setQueries(recent)
     } catch (err) {
       console.error('Failed to load DNS server:', err)
       setError('Could not load the DNS server settings.')
     } finally {
       setLoaded(true)
     }
-  }, [search])
+  }, [filter])
 
   useEffect(() => {
     load()
@@ -82,7 +93,7 @@ export default function DnsPage({ onLogout }: { onLogout: () => void }) {
   const importList = async () => {
     const ok = await run(async () => {
       const r = await api.importDnsRules(listAction, listText)
-      setNotice(`${r.added} domains added, ${r.existing} already had a rule, ${r.skipped} lines skipped.`)
+      setNotice(`${r.added} domains added, ${r.existing} already had a rule, ${r.skipped} lines skipped${r.over_limit ? `, ${r.over_limit} left out (rule limit)` : ''}.`)
     })
     if (ok) {
       setImporting(false)
@@ -139,7 +150,7 @@ export default function DnsPage({ onLogout }: { onLogout: () => void }) {
               <div className="panel-b">
                 <label className="check">
                   <input type="checkbox" checked={dns.enabled} disabled={busy} onChange={e => run(() => api.updateDns({ enabled: e.target.checked }))} />
-                  <span>Enable the DNS server<span className="hint">Answers on {dns.server_ip} for clients connected to the VPN.</span></span>
+                  <span>Enable the DNS server<span className="hint">Answers on {dns.server_ip} for clients connected to the VPN. Devices set up with this DNS stop resolving names if you turn it off.</span></span>
                 </label>
                 <label className="check">
                   <input type="checkbox" checked={dns.log_queries} disabled={busy} onChange={e => run(() => api.updateDns({ log_queries: e.target.checked }))} />

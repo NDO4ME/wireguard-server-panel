@@ -286,7 +286,7 @@ class ApiClient {
     await this.request('/dns/rules', { method: 'POST', body: JSON.stringify({ domain, action, upstream }) });
   }
 
-  async importDnsRules(action: DnsAction, text: string): Promise<{ added: number; skipped: number; existing: number }> {
+  async importDnsRules(action: DnsAction, text: string): Promise<{ added: number; skipped: number; existing: number; over_limit: number }> {
     return this.request('/dns/rules/import', { method: 'POST', body: JSON.stringify({ action, text }) });
   }
 

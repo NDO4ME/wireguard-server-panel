@@ -4,7 +4,22 @@ import "github.com/ndo4me/wireguard-server-panel/pkg/dnsserver"
 
 // DNSRules returns all rules ordered by domain.
 func (d *Database) DNSRules() ([]dnsserver.Rule, error) {
-	rows, err := d.conn.Query("SELECT id, domain, action, upstream FROM dns_rules ORDER BY domain")
+	return d.queryRules("SELECT id, domain, action, upstream FROM dns_rules ORDER BY domain")
+}
+
+// DNSRulePage returns up to limit rules whose domain contains search, and how
+// many match in total.
+func (d *Database) DNSRulePage(search string, limit int) ([]dnsserver.Rule, int, error) {
+	var n int
+	if err := d.conn.QueryRow("SELECT COUNT(*) FROM dns_rules WHERE ? = '' OR instr(domain, ?) > 0", search, search).Scan(&n); err != nil {
+		return nil, 0, err
+	}
+	rules, err := d.queryRules("SELECT id, domain, action, upstream FROM dns_rules WHERE ? = '' OR instr(domain, ?) > 0 ORDER BY domain LIMIT ?", search, search, limit)
+	return rules, n, err
+}
+
+func (d *Database) queryRules(query string, args ...any) ([]dnsserver.Rule, error) {
+	rows, err := d.conn.Query(query, args...)
 	if err != nil {
 		return nil, err
 	}
@@ -18,6 +33,13 @@ func (d *Database) DNSRules() ([]dnsserver.Rule, error) {
 		rules = append(rules, r)
 	}
 	return rules, rows.Err()
+}
+
+// DNSRuleExists reports whether a rule for domain is stored.
+func (d *Database) DNSRuleExists(domain string) (bool, error) {
+	var n int
+	err := d.conn.QueryRow("SELECT COUNT(*) FROM dns_rules WHERE domain = ?", domain).Scan(&n)
+	return n > 0, err
 }
 
 // DNSRuleCount returns the number of stored rules.
@@ -36,31 +58,31 @@ func (d *Database) SaveDNSRule(r dnsserver.Rule) error {
 }
 
 // ImportDNSRules adds domains in one transaction. Existing rules are kept, and
-// at most room new rules are added.
-func (d *Database) ImportDNSRules(domains []string, action string, room int) (int, error) {
+// at most room new rules are added; dropped counts those left out for lack of room.
+func (d *Database) ImportDNSRules(domains []string, action string, room int) (added, dropped int, err error) {
 	tx, err := d.conn.Begin()
 	if err != nil {
-		return 0, err
+		return 0, 0, err
 	}
 	defer tx.Rollback()
 	stmt, err := tx.Prepare("INSERT INTO dns_rules (domain, action) VALUES (?, ?) ON CONFLICT(domain) DO NOTHING")
 	if err != nil {
-		return 0, err
+		return 0, 0, err
 	}
 	defer stmt.Close()
-	added := 0
-	for _, dom := range domains {
+	for i, dom := range domains {
 		if added >= room {
+			dropped = len(domains) - i
 			break
 		}
 		res, err := stmt.Exec(dom, action)
 		if err != nil {
-			return 0, err
+			return 0, 0, err
 		}
 		n, _ := res.RowsAffected()
 		added += int(n)
 	}
-	return added, tx.Commit()
+	return added, dropped, tx.Commit()
 }
 
 // DeleteDNSRule removes one rule.

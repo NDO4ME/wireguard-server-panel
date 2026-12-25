@@ -95,6 +95,10 @@ func (h *SettingsHandler) UpdateSettings(c *gin.Context) {
 		return
 	}
 
+	if req.DNS != nil && dnsNamesDisabledServer(*req.DNS, h.config.WireGuard.Subnet) {
+		c.JSON(http.StatusBadRequest, models.ErrorResponse{Error: "Enable the DNS server (DNS page) before giving its address to clients"})
+		return
+	}
 	// Login page appearance (validated as a whole before anything is stored)
 	if err := saveLoginPage(&req); err != nil {
 		c.JSON(http.StatusBadRequest, models.ErrorResponse{Error: err.Error()})
@@ -263,4 +267,21 @@ func validCIDRList(v string) bool {
 		}
 	}
 	return true
+}
+
+// dnsNamesDisabledServer reports whether v hands clients the panel's own DNS
+// address while that server is switched off.
+func dnsNamesDisabledServer(v, subnet string) bool {
+	p, err := netip.ParsePrefix(subnet)
+	if err != nil {
+		return false
+	}
+	own := p.Masked().Addr().Next()
+	for _, part := range strings.Split(v, ",") {
+		if a, err := netip.ParseAddr(strings.TrimSpace(part)); err == nil && a == own {
+			on, err := db.DB.GetSetting("dns_enabled")
+			return err == nil && on != "true"
+		}
+	}
+	return false
 }

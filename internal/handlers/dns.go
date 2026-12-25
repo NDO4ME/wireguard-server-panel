@@ -137,21 +137,16 @@ func (h *DNSHandler) changed(c *gin.Context, extra gin.H) {
 
 // Get returns settings, counters and a page of rules (?q= filters by domain).
 func (h *DNSHandler) Get(c *gin.Context) {
-	rules, err := db.DB.DNSRules()
+	q := strings.ToLower(strings.TrimSpace(c.Query("q")))
+	page, matched, err := db.DB.DNSRulePage(q, dnsRulePage)
 	if err != nil {
 		h.internal(c, "load DNS rules", err)
 		return
 	}
-	q := strings.ToLower(strings.TrimSpace(c.Query("q")))
-	page := make([]dnsserver.Rule, 0, dnsRulePage)
-	matched := 0
-	for _, r := range rules {
-		if q == "" || strings.Contains(r.Domain, q) {
-			matched++
-			if len(page) < dnsRulePage {
-				page = append(page, r)
-			}
-		}
+	total, err := db.DB.DNSRuleCount()
+	if err != nil {
+		h.internal(c, "load DNS rules", err)
+		return
 	}
 	c.JSON(http.StatusOK, gin.H{
 		"enabled":       dnsSetting("dns_enabled", "false") == "true",
@@ -164,7 +159,7 @@ func (h *DNSHandler) Get(c *gin.Context) {
 		"stats":         h.server.Stats(),
 		"rules":         page,
 		"rules_matched": matched,
-		"rules_total":   len(rules),
+		"rules_total":   total,
 	})
 }
 
@@ -267,7 +262,12 @@ func (h *DNSHandler) SaveRule(c *gin.Context) {
 		h.internal(c, "save the rule", err)
 		return
 	}
-	if n >= dnsserver.MaxRules {
+	exists, err := db.DB.DNSRuleExists(domain)
+	if err != nil {
+		h.internal(c, "save the rule", err)
+		return
+	}
+	if !exists && n >= dnsserver.MaxRules {
 		dnsFail(c, http.StatusBadRequest, "Rule limit reached")
 		return
 	}
@@ -293,7 +293,11 @@ func (h *DNSHandler) ImportRules(c *gin.Context) {
 		dnsFail(c, http.StatusBadRequest, "Action must be block or allow")
 		return
 	}
-	domains, skipped := dnsserver.ParseList(req.Text)
+	domains, skipped, err := dnsserver.ParseList(req.Text)
+	if err != nil {
+		dnsFail(c, http.StatusBadRequest, err.Error())
+		return
+	}
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	n, err := db.DB.DNSRuleCount()
@@ -301,12 +305,12 @@ func (h *DNSHandler) ImportRules(c *gin.Context) {
 		h.internal(c, "import the list", err)
 		return
 	}
-	added, err := db.DB.ImportDNSRules(domains, req.Action, dnsserver.MaxRules-n)
+	added, dropped, err := db.DB.ImportDNSRules(domains, req.Action, dnsserver.MaxRules-n)
 	if err != nil {
 		h.internal(c, "import the list", err)
 		return
 	}
-	h.changed(c, gin.H{"added": added, "skipped": skipped, "existing": len(domains) - added})
+	h.changed(c, gin.H{"added": added, "skipped": skipped, "existing": len(domains) - added - dropped, "over_limit": dropped})
 }
 
 // DeleteRule removes one rule.

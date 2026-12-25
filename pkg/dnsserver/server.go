@@ -20,6 +20,10 @@ import (
 const (
 	maxInflight    = 256
 	maxTCPConns    = 64
+	maxPerClient   = 48 // concurrent UDP queries of one client
+	maxTCPPerHost  = 8
+	queryBudget    = 4 * time.Second  // for all upstreams of one query
+	downFor        = 30 * time.Second // a failed upstream is tried last
 	maxLog         = 200
 	maxPacket      = 65535
 	upstreamWait   = 2 * time.Second
@@ -75,6 +79,11 @@ type Server struct {
 	kick     chan struct{}
 	inflight chan struct{}
 	tcpSlots chan struct{}
+
+	useMu    sync.Mutex
+	udpUse   map[string]int
+	tcpUse   map[string]int
+	downTill map[string]time.Time
 }
 
 // New creates a server listening on listen ("10.8.0.1:53") for clients in subnet.
@@ -86,6 +95,9 @@ func New(listen string, subnet netip.Prefix) *Server {
 		kick:     make(chan struct{}, 1),
 		inflight: make(chan struct{}, maxInflight),
 		tcpSlots: make(chan struct{}, maxTCPConns),
+		udpUse:   map[string]int{},
+		tcpUse:   map[string]int{},
+		downTill: map[string]time.Time{},
 	}
 }
 
@@ -194,12 +206,12 @@ func (s *Server) listen() (stop func(), err error) {
 		return nil, err
 	}
 	var wg sync.WaitGroup
-	done := make(chan struct{})
+	ctx, cancel := context.WithCancel(context.Background())
 	wg.Add(2)
-	go func() { defer wg.Done(); s.serveUDP(pc, done) }()
-	go func() { defer wg.Done(); s.serveTCP(ln, done, &wg) }()
+	go func() { defer wg.Done(); s.serveUDP(ctx, pc) }()
+	go func() { defer wg.Done(); s.serveTCP(ctx, ln, &wg) }()
 	return func() {
-		close(done)
+		cancel()
 		pc.Close()
 		ln.Close()
 		wg.Wait()
@@ -216,17 +228,38 @@ func (s *Server) allowed(a net.Addr) (string, bool) {
 	return ip.String(), s.subnet.Contains(ip) || ip.IsLoopback()
 }
 
-func (s *Server) serveUDP(pc net.PacketConn, done chan struct{}) {
+// acquire counts one unit of client in use, refusing above max.
+func (s *Server) acquire(use map[string]int, client string, max int) bool {
+	s.useMu.Lock()
+	defer s.useMu.Unlock()
+	if use[client] >= max {
+		return false
+	}
+	use[client]++
+	return true
+}
+
+func (s *Server) release(use map[string]int, client string) {
+	s.useMu.Lock()
+	defer s.useMu.Unlock()
+	if use[client]--; use[client] <= 0 {
+		delete(use, client)
+	}
+}
+
+// guard keeps a bug triggered by one query from taking the whole panel down.
+func guard() {
+	if r := recover(); r != nil {
+		log.Printf("dns: recovered from panic: %v", r)
+	}
+}
+
+func (s *Server) serveUDP(ctx context.Context, pc net.PacketConn) {
 	buf := make([]byte, maxPacket)
 	for {
 		n, from, err := pc.ReadFrom(buf)
 		if err != nil {
-			select {
-			case <-done:
-				return
-			default:
-			}
-			if errors.Is(err, net.ErrClosed) {
+			if ctx.Err() != nil || errors.Is(err, net.ErrClosed) {
 				return
 			}
 			time.Sleep(50 * time.Millisecond)
@@ -236,31 +269,31 @@ func (s *Server) serveUDP(pc net.PacketConn, done chan struct{}) {
 		if !ok {
 			continue
 		}
+		if !s.acquire(s.udpUse, client, maxPerClient) {
+			continue // one client cannot take every slot
+		}
 		select {
 		case s.inflight <- struct{}{}:
 		default:
+			s.release(s.udpUse, client)
 			continue // overloaded: the client retries
 		}
 		q := append([]byte(nil), buf[:n]...)
 		go func() {
-			defer func() { <-s.inflight }()
-			if resp := s.handle(q, client, "udp"); resp != nil {
+			defer func() { <-s.inflight; s.release(s.udpUse, client) }()
+			defer guard()
+			if resp := s.handle(ctx, q, client, "udp"); resp != nil {
 				_, _ = pc.WriteTo(resp, from)
 			}
 		}()
 	}
 }
 
-func (s *Server) serveTCP(ln net.Listener, done chan struct{}, wg *sync.WaitGroup) {
+func (s *Server) serveTCP(ctx context.Context, ln net.Listener, wg *sync.WaitGroup) {
 	for {
 		c, err := ln.Accept()
 		if err != nil {
-			select {
-			case <-done:
-				return
-			default:
-			}
-			if errors.Is(err, net.ErrClosed) {
+			if ctx.Err() != nil || errors.Is(err, net.ErrClosed) {
 				return
 			}
 			time.Sleep(50 * time.Millisecond)
@@ -271,32 +304,31 @@ func (s *Server) serveTCP(ln net.Listener, done chan struct{}, wg *sync.WaitGrou
 			c.Close()
 			continue
 		}
+		if !s.acquire(s.tcpUse, client, maxTCPPerHost) {
+			c.Close()
+			continue
+		}
 		select {
 		case s.tcpSlots <- struct{}{}:
 		default:
+			s.release(s.tcpUse, client)
 			c.Close()
 			continue
 		}
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			defer func() { <-s.tcpSlots }()
-			finished := make(chan struct{})
-			defer close(finished)
-			go func() { // unblock reads on shutdown
-				select {
-				case <-done:
-				case <-finished:
-				}
-				c.Close()
-			}()
+			defer func() { <-s.tcpSlots; s.release(s.tcpUse, client) }()
+			defer guard()
+			defer c.Close()
+			defer context.AfterFunc(ctx, func() { c.Close() })() // unblock reads on shutdown
 			for {
 				_ = c.SetDeadline(time.Now().Add(tcpIdle))
 				q, err := readTCP(c)
 				if err != nil {
 					return
 				}
-				resp := s.handle(q, client, "tcp")
+				resp := s.handle(ctx, q, client, "tcp")
 				if resp == nil || writeTCP(c, resp) != nil {
 					return
 				}
@@ -327,7 +359,7 @@ func writeTCP(w io.Writer, m []byte) error {
 }
 
 // handle answers one query; nil means "send nothing".
-func (s *Server) handle(msg []byte, client, network string) []byte {
+func (s *Server) handle(ctx context.Context, msg []byte, client, network string) []byte {
 	var p dnsmessage.Parser
 	h, err := p.Start(msg)
 	if err != nil || h.Response {
@@ -360,17 +392,61 @@ func (s *Server) handle(msg []byte, client, network string) []byte {
 	if found && rule.Action == ActionForward {
 		upstreams = []string{rule.Upstream}
 	}
-	for _, up := range upstreams {
-		resp, err := exchange(network, up, msg, q)
-		if err == nil {
-			binary.BigEndian.PutUint16(resp, h.ID)
-			s.record(client, name, q.Type, "forwarded")
-			return resp
+	qctx, cancel := context.WithTimeout(ctx, queryBudget)
+	defer cancel()
+	var refusal []byte // an upstream's SERVFAIL/REFUSED, if nothing better turns up
+	for _, up := range s.order(upstreams) {
+		if qctx.Err() != nil {
+			break
 		}
+		resp, err := exchange(qctx, network, up, msg, q)
+		if err != nil {
+			s.markDown(up)
+			continue
+		}
+		s.markUp(up)
+		binary.BigEndian.PutUint16(resp, h.ID)
+		if code := dnsmessage.RCode(resp[3] & 0x0f); code == dnsmessage.RCodeServerFailure || code == dnsmessage.RCodeRefused {
+			refusal = resp
+			continue
+		}
+		s.record(client, name, q.Type, "forwarded")
+		return resp
 	}
 	s.failed.Add(1)
 	s.record(client, name, q.Type, "failed")
+	if refusal != nil {
+		return refusal
+	}
 	return reply(h, &q, dnsmessage.RCodeServerFailure)
+}
+
+// order puts recently failed upstreams last, so a dead one does not delay every query.
+func (s *Server) order(ups []string) []string {
+	s.useMu.Lock()
+	defer s.useMu.Unlock()
+	now := time.Now()
+	var ok, down []string
+	for _, u := range ups {
+		if now.Before(s.downTill[u]) {
+			down = append(down, u)
+		} else {
+			ok = append(ok, u)
+		}
+	}
+	return append(ok, down...)
+}
+
+func (s *Server) markDown(u string) {
+	s.useMu.Lock()
+	s.downTill[u] = time.Now().Add(downFor)
+	s.useMu.Unlock()
+}
+
+func (s *Server) markUp(u string) {
+	s.useMu.Lock()
+	delete(s.downTill, u)
+	s.useMu.Unlock()
 }
 
 func reply(h dnsmessage.Header, q *dnsmessage.Question, code dnsmessage.RCode) []byte {
@@ -392,7 +468,7 @@ var bufPool = sync.Pool{New: func() any { b := make([]byte, maxPacket); return &
 
 // exchange forwards msg with a fresh random ID and only accepts a reply that
 // carries that ID and the same question.
-func exchange(network, upstream string, msg []byte, q dnsmessage.Question) ([]byte, error) {
+func exchange(ctx context.Context, network, upstream string, msg []byte, q dnsmessage.Question) ([]byte, error) {
 	out := append([]byte(nil), msg...)
 	var id [2]byte
 	if _, err := rand.Read(id[:]); err != nil {
@@ -400,12 +476,15 @@ func exchange(network, upstream string, msg []byte, q dnsmessage.Question) ([]by
 	}
 	copy(out, id[:])
 
-	c, err := net.DialTimeout(network, upstream, upstreamWait)
+	ctx, cancel := context.WithTimeout(ctx, upstreamWait)
+	defer cancel()
+	var d net.Dialer
+	c, err := d.DialContext(ctx, network, upstream)
 	if err != nil {
 		return nil, err
 	}
 	defer c.Close()
-	_ = c.SetDeadline(time.Now().Add(upstreamWait))
+	defer context.AfterFunc(ctx, func() { c.Close() })() // timeout or shutdown
 
 	if network == "tcp" {
 		if err := writeTCP(c, out); err != nil {
